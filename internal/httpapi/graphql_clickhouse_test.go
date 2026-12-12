@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -103,6 +104,13 @@ func TestGraphQLTorznabClickHouse(t *testing.T) {
 			rss := func(s string) string {
 				return request(h, "GET", "/torznab/api?apikey=reader-token&"+s, "", "").Body.String()
 			}
+			metrics := gqlMap{"input": gqlMap{"bucketDuration": "hour", "sources": []string{"dht"},
+				"startTime": item.FirstSeen.Add(-time.Hour).Format(time.RFC3339), "endTime": item.LastSeen.Add(time.Hour).Format(time.RFC3339)}}
+			enqueue := gqlMap{"input": gqlMap{"apisDisabled": true, "batchSize": 5, "chunkSize": 10}}
+			compatGraphQL(t, h, enqueueQuery, enqueue, "reader-token", true)
+			compatGraphQL(t, h, enqueueQuery, enqueue, "admin-token", mode == "basic")
+			compatGraphQL(t, h, queueMetricQuery, nil, "reader-token", true)
+			chart := compatGraphQL(t, h, torrentMetricQuery, metrics, "reader-token", mode == "basic")
 			if mode == "basic" {
 				if !strings.Contains(body, `"publishedAt":null`) || !strings.Contains(body, `"contentType":null`) {
 					t.Fatal(body)
@@ -115,6 +123,19 @@ func TestGraphQLTorznabClickHouse(t *testing.T) {
 			}
 			if !strings.Contains(body, "via-graphql") || !strings.Contains(body, `"filesStatus":"multi"`) {
 				t.Fatal(body)
+			}
+			if !strings.Contains(chart, `"source":"dht"`) || !strings.Contains(chart, `"count":1`) || !strings.Contains(chart, `"updated":false`) {
+				t.Fatal(chart)
+			}
+			if data := compatGraphQL(t, h, queueMetricQuery, nil, "admin-token", false); !strings.Contains(data, `"status":"pending"`) {
+				t.Fatal(data)
+			}
+			if data := compatGraphQL(t, h, jobsQuery, gqlMap{"input": gqlMap{"statuses": []string{"pending"}}}, "admin-token", false); !strings.Contains(data, `"totalCount":1`) {
+				t.Fatal(data)
+			}
+			compatGraphQL(t, h, purgeQuery, gqlMap{"input": gqlMap{"statuses": []string{"pending"}}}, "admin-token", false)
+			if data := compatGraphQL(t, h, jobsQuery, gqlMap{"input": gqlMap{}}, "admin-token", false); !strings.Contains(data, `"totalCount":0`) {
+				t.Fatal(data)
 			}
 			body = compatGraphQL(t, h, `{torrentContent {search(input:{
     orderBy:[{field:name,descending:true}]
@@ -132,6 +153,29 @@ func TestGraphQLTorznabClickHouse(t *testing.T) {
 			if feed = rss("t=search&cat=2040,5045"); strings.Contains(feed, "<item>") || strings.Contains(feed, "<error") {
 				t.Fatal(feed)
 			}
+			compatGraphQL(t, h, enqueueQuery, enqueue, "admin-token", false)
+			func() {
+				workerCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+				done := make(chan error, 1)
+				go func() { done <- service.RunJobs(workerCtx) }()
+				defer func() {
+					stop()
+					if e := <-done; e != nil && !errors.Is(e, context.Canceled) {
+						t.Error(e)
+					}
+				}()
+				for {
+					data := compatGraphQL(t, h, `{queue{jobs(input:{limit:1}){items{status processed}}}}`, nil, "admin-token", false)
+					if strings.Contains(data, `"status":"processed"`) && strings.Contains(data, `"processed":1`) {
+						break
+					}
+					if workerCtx.Err() != nil || strings.Contains(data, `"status":"failed"`) {
+						t.Fatal(data)
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+			}()
+			compatGraphQL(t, h, `mutation Reclassify($hash:Hash20!) {torrent {reprocess(input:{infoHashes:[$hash],classifierRematch:true,apisDisabled:true,localSearchDisabled:true})}}`, gqlMap{"hash": item.V1}, "admin-token", false)
 			if _, err = service.Manage(ctx, model.Change{Scope: "public", Action: "block", IDs: []string{item.ID}}); err != nil {
 				t.Fatal(err)
 			}
@@ -140,6 +184,31 @@ func TestGraphQLTorznabClickHouse(t *testing.T) {
 			}
 			if feed = rss("t=search"); strings.Contains(feed, "<item>") || strings.Contains(feed, "<error") {
 				t.Fatal(feed)
+			}
+			if data := compatGraphQL(t, h, torrentMetricQuery, metrics, "reader-token", false); !strings.Contains(data, `"buckets":[]`) {
+				t.Fatal(data)
+			}
+			movie := item
+			movie.ID, movie.V1 = strings.Repeat("cd", 32), strings.Repeat("23", 20)
+			movie.V2 = movie.ID
+			movie.ContentType, movie.Name = "movie", "Sample_3DSBS_2025"
+			for _, kind := range []string{"meta", "seen", "edit", "health"} {
+				insert(kind, movie)
+			}
+			otherScope := movie
+			otherScope.Scope = "i2p"
+			insert("meta", otherScope)
+			del := `mutation Delete($h:Hash20!){torrent{delete(infoHashes:[$h])}}`
+			compatGraphQL(t, h, del, gqlMap{"h": movie.V1}, "reader-token", true)
+			if feed = rss("t=movie&cat=2060"); !strings.Contains(feed, movie.Name) {
+				t.Fatal(feed)
+			}
+			compatGraphQL(t, h, del, gqlMap{"h": movie.V1}, "admin-token", false)
+			if data, e := db.Search(ctx, model.Search{Scope: "public", Visibility: "all", Hashes: []string{movie.ID}}); e != nil || len(data.Items) != 0 {
+				t.Fatal("deleted metadata still present", data, e)
+			}
+			if data, e := db.Search(ctx, model.Search{Scope: "i2p", Hashes: []string{movie.ID}}); e != nil || len(data.Items) != 1 {
+				t.Fatal("wrong scope removed", data, e)
 			}
 		})
 	}

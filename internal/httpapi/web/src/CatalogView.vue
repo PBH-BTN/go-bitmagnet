@@ -141,9 +141,9 @@ function manage(action:Action,rows:Torrent[]){
 function updated(count:number){
   const action=operation.value?.action
   operation.value=undefined
-  Message.success('已更新 '+count+' 项')
+  Message.success((action==='delete'?'已删除 ':'已更新 ')+count+' 项')
   if(detailID.value){
-    if(action==='hide'||action==='block')closeDetail()
+    if(action==='hide'||action==='block'||action==='delete')closeDetail()
     else void open(detailID.value)
   }
   void load(offset.value)

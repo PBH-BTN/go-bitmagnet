@@ -62,12 +62,23 @@ func NewWithAuth(backend Backend, cfg AuthConfig) http.Handler {
 	mux.HandleFunc("/api/session", a.sessionHandler)
 	mux.HandleFunc("GET /api/export", a.auth(a.export))
 	mux.HandleFunc("POST /api/manage", a.auth(a.manage))
+	mux.HandleFunc("GET /api/jobs", a.auth(a.jobAPI))
+	mux.HandleFunc("POST /api/jobs/reprocess", a.auth(a.jobAPI))
+	mux.HandleFunc("POST /api/jobs/purge", a.auth(a.jobAPI))
+	mux.HandleFunc("GET /api/metrics/torrents", a.auth(a.jobAPI))
+	mux.HandleFunc("GET /api/metrics/queue", a.auth(a.jobAPI))
 	mux.HandleFunc("GET /api/torrents/{hash}", a.auth(a.detail))
 	mux.HandleFunc("POST /api/import", a.auth(a.upload))
 	mux.HandleFunc("POST /import", a.auth(a.upload))
 	mux.HandleFunc("GET /torznab", a.auth(a.torznab))
 	mux.HandleFunc("GET /torznab/api", a.auth(a.torznab))
 	mux.HandleFunc("POST /graphql", a.auth(a.graphql()))
+	mux.Handle("GET /graphql", http.RedirectHandler("/#graphql", http.StatusFound))
+	mux.Handle("GET /webui", http.RedirectHandler("/", http.StatusFound))
+	mux.Handle("GET /webui/", http.RedirectHandler("/", http.StatusFound))
+	if cfg.Pprof && cfg.Enabled() {
+		a.profiling(mux)
+	}
 	dist, err := fs.Sub(site, "web/dist")
 	if err != nil {
 		panic(err)

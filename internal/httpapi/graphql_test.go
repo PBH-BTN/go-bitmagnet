@@ -235,7 +235,7 @@ func TestGraphQLUpstreamDocuments(t *testing.T) {
 		}
 		return string(data) + "\n"
 	}
-	h := New(compatFixture(), "")
+	h := New(newJobsFixture(t), "")
 	for _, tc := range []struct {
 		path, fragments string
 		vars            gqlMap
@@ -243,11 +243,17 @@ func TestGraphQLUpstreamDocuments(t *testing.T) {
 		{"queries/TorrentContentSearch", "TorrentContentSearchResult TorrentContent Content Torrent", gqlMap{"input": gqlMap{"limit": 10, "page": 1, "facets": gqlMap{"contentType": gqlMap{"aggregate": true}}}}},
 		{"queries/TorrentFiles", "TorrentFilesQueryResult TorrentFile", gqlMap{"input": gqlMap{"infoHashes": []string{hash1}}}},
 		{"queries/TorrentSuggestTags", "", gqlMap{"input": gqlMap{"prefix": "be"}}},
+		{"queries/TorrentMetrics", "", gqlMap{"input": gqlMap{"bucketDuration": "day", "sources": []string{"dht"}}}},
+		{"queries/QueueJobs", "QueueJobsQueryResult QueueJob", gqlMap{"input": gqlMap{"page": 1, "limit": 20, "orderBy": []gqlMap{{"field": "ran_at", "descending": true}, {"field": "created_at", "descending": true}}}}},
+		{"queries/QueueMetrics", "", gqlMap{"input": gqlMap{"bucketDuration": "hour"}}},
 		{"queries/HealthCheck", "", nil}, {"queries/Version", "", nil},
 		{"mutations/TorrentPutTags", "", gqlMap{"infoHashes": []string{hash1}, "tagNames": []string{"test"}}},
 		{"mutations/TorrentSetTags", "", gqlMap{"infoHashes": []string{hash1}, "tagNames": []string{"test"}}},
 		{"mutations/TorrentDeleteTags", "", gqlMap{"infoHashes": []string{hash1}, "tagNames": []string{"test"}}},
 		{"mutations/TorrentReprocess", "", gqlMap{"input": gqlMap{"infoHashes": []string{hash1}}}},
+		{"mutations/TorrentDelete", "", gqlMap{"infoHashes": []string{hash1}}},
+		{"mutations/QueueEnqueueReprocessTorrentsBatch", "", gqlMap{"input": gqlMap{"purge": false, "apisDisabled": true, "contentTypes": []any{"movie", nil}}}},
+		{"mutations/QueuePurgeJobs", "", gqlMap{"input": gqlMap{"statuses": []string{"pending"}}}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			q := read(tc.path)

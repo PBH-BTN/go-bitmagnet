@@ -56,3 +56,9 @@ CREATE TABLE IF NOT EXISTS torrent_edits (
     episode UInt32, tmdb_id UInt32, languages Array(String), genres Array(String)),
   enriched_at UInt64
 ) ENGINE = ReplacingMergeTree(revision) ORDER BY (scope, torrent_id);
+
+ALTER TABLE torrent_meta ADD COLUMN IF NOT EXISTS initial_tags Array(String),
+  ADD COLUMN IF NOT EXISTS initial_enriched_at UInt64;
+
+CREATE TABLE IF NOT EXISTS torrent_imported AS torrent_meta
+  ENGINE = ReplacingMergeTree ORDER BY (scope,torrent_id);

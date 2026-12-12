@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"strings"
@@ -75,15 +76,32 @@ func gqlGroup(t *gql.Object) *gql.Field {
 	return &gql.Field{Type: t, Resolve: func(gql.ResolveParams) (any, error) { return true, nil }}
 }
 
+func (a api) gqlAdminGroup(t *gql.Object) *gql.Field {
+	return &gql.Field{Type: t, Resolve: func(r gql.ResolveParams) (any, error) {
+		if !isAdmin(r.Context) {
+			return nil, errors.New("administrator access required")
+		}
+		if a.backend.Stats().Mode == "basic" {
+			return nil, errors.New("full mode required")
+		}
+		return true, nil
+	}}
+}
+
 func (a api) graphql() http.HandlerFunc {
 	file := gqlFileSchema()
 	query := gqlObject("Query", gql.Fields{
 		"version":        {Type: gql.String, Resolve: func(gql.ResolveParams) (any, error) { return "MagnetHarvester", nil }},
 		"torrentContent": gqlGroup(a.contentQuery(file)),
 		"torrent":        gqlGroup(a.torrentQuery(file)),
+		"queue":          a.gqlAdminGroup(a.queueQuery()),
 		"health":         a.healthField(), "workers": a.workersField(),
 	})
-	schema, err := gql.NewSchema(gql.SchemaConfig{Query: query, Mutation: gqlObject("Mutation", gql.Fields{"torrent": gqlGroup(a.torrentMutation())})})
+	mutation := gqlObject("Mutation", gql.Fields{
+		"torrent": a.gqlAdminGroup(a.torrentMutation()),
+		"queue":   a.gqlAdminGroup(a.queueMutation()),
+	})
+	schema, err := gql.NewSchema(gql.SchemaConfig{Query: query, Mutation: mutation})
 	if err != nil {
 		panic(err)
 	}
@@ -113,8 +131,90 @@ func (a api) graphql() http.HandlerFunc {
 			respond(w, 200, &gql.Result{Errors: check.Errors})
 			return
 		}
+		if err := validateMutationInputs(doc, &schema, body.OperationName, body.Variables); err != nil {
+			respond(w, 200, &gql.Result{Errors: gqlerrors.FormatErrors(err)})
+			return
+		}
 		respond(w, 200, gql.Execute(gql.ExecuteParams{Context: ctx, Schema: schema, AST: doc, Args: body.Variables, OperationName: body.OperationName}))
 	}
+}
+
+// graphql-go accepts non-Boolean JSON as booleans and rounds numeric inputs.
+// Mutations, especially purge, require unambiguous JSON types before coercion.
+func validateMutationInputs(doc *ast.Document, schema *gql.Schema, op string, vars gqlMap) error {
+	for _, def := range doc.Definitions {
+		d, ok := def.(*ast.OperationDefinition)
+		if !ok || d.Operation != "mutation" || op != "" && (d.Name == nil || d.Name.Value != op) {
+			continue
+		}
+		for _, v := range d.VariableDefinitions {
+			if !validMutationValue(variableType(schema, v.Type), vars[v.Variable.Name.Value]) {
+				return errors.New("invalid mutation variable")
+			}
+		}
+	}
+	return nil
+}
+
+func variableType(schema *gql.Schema, t ast.Type) gql.Type {
+	switch part := t.(type) {
+	case *ast.NonNull:
+		return variableType(schema, part.Type)
+	case *ast.List:
+		return gql.NewList(variableType(schema, part.Type))
+	case *ast.Named:
+		return schema.Type(part.Name.Value)
+	}
+	return nil
+}
+
+func validMutationValue(t gql.Type, v any) bool {
+	if v == nil {
+		return true
+	} // Required arguments are checked by graphql-go.
+	switch x := t.(type) {
+	case *gql.NonNull:
+		return validMutationValue(x.OfType, v)
+	case *gql.List:
+		list, ok := v.([]any)
+		if !ok {
+			return validMutationValue(x.OfType, v)
+		}
+		if len(list) > 100 {
+			return false
+		}
+		for _, item := range list {
+			if !validMutationValue(x.OfType, item) {
+				return false
+			}
+		}
+		return true
+	case *gql.InputObject:
+		obj, ok := v.(gqlMap)
+		if !ok {
+			return false
+		}
+		for key, raw := range obj {
+			field := x.Fields()[key]
+			if field == nil || x.Name() == "QueuePurgeJobsInput" && raw == nil || !validMutationValue(field.Type, raw) {
+				return false
+			}
+		}
+		return true
+	case *gql.Scalar:
+		switch x.Name() {
+		case "Boolean":
+			_, ok := v.(bool)
+			return ok
+		case "Int":
+			n, ok := v.(float64)
+			return ok && n == math.Trunc(n)
+		case "String":
+			_, ok := v.(string)
+			return ok
+		}
+	}
+	return true
 }
 
 // Count expanded selections before executing a mutation. In particular,
@@ -126,9 +226,9 @@ func checkGraphQL(doc *ast.Document, operation string) error {
 			fragments[f.Name.Value] = f
 		}
 	}
-	var fields, reads, writes int
-	var visit func(*ast.SelectionSet, int) bool
-	visit = func(s *ast.SelectionSet, depth int) bool {
+	var fields, reads, writes, cost int
+	var visit func(*ast.SelectionSet, int, int) bool
+	visit = func(s *ast.SelectionSet, depth, weight int) bool {
 		if s == nil {
 			return true
 		}
@@ -137,6 +237,8 @@ func checkGraphQL(doc *ast.Document, operation string) error {
 		}
 		for _, sel := range s.Selections {
 			fields++
+			cost += weight
+			nextWeight := weight
 			nested := sel.GetSelectionSet()
 			switch f := sel.(type) {
 			case *ast.FragmentSpread:
@@ -145,15 +247,23 @@ func checkGraphQL(doc *ast.Document, operation string) error {
 				}
 			case *ast.Field:
 				switch f.Name.Value {
-				case "search", "files", "listSources", "suggestTags":
-					if f.Name.Value != "files" || len(f.Arguments) != 0 {
+				case "search", "listSources", "suggestTags", "jobs", "metrics":
+					reads++
+				case "files":
+					if len(f.Arguments) != 0 {
 						reads++
+					} else {
+						nextWeight = 10000
 					}
-				case "setTags", "putTags", "deleteTags", "reprocess":
+				case "items":
+					nextWeight = 100
+				case "buckets":
+					nextWeight = 5000
+				case "setTags", "putTags", "deleteTags", "reprocess", "delete", "purgeJobs", "enqueueReprocessTorrentsBatch":
 					writes++
 				}
 			}
-			if fields > 512 || reads > 4 || writes > 1 || !visit(nested, depth+1) {
+			if fields > 512 || reads > 4 || writes > 1 || cost > 150000 || !visit(nested, depth+1, nextWeight) {
 				return false
 			}
 		}
@@ -161,7 +271,7 @@ func checkGraphQL(doc *ast.Document, operation string) error {
 	}
 	for _, d := range doc.Definitions {
 		if op, ok := d.(*ast.OperationDefinition); ok && (operation == "" || op.Name != nil && op.Name.Value == operation) {
-			if !visit(op.SelectionSet, 0) {
+			if !visit(op.SelectionSet, 0, 1) {
 				return errors.New("request exceeds selection or operation budget")
 			}
 		}

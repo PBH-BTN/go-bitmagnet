@@ -28,7 +28,7 @@ const metadata=computed(()=>{
     ['发布组',t.release_group],['IMDb ID',t.imdb_id],['TMDB ID',t.tmdb_id||''],
   ].filter(([,value])=>!!value).map(([label,value])=>({label:String(label),value:String(value)}))
 })
-const extras:Action[]=['reclassify','hide','block']
+const extras:Action[]=['reclassify','hide','block','delete']
 </script>
 <template>
   <AModal visible title="种子详情" title-align="start" width="min(94vw,780px)" :footer="false" @cancel="emit('close')">
@@ -40,6 +40,7 @@ const extras:Action[]=['reclassify','hide','block']
         <ATag color="arcoblue">{{formatBytes(item.total_size)}}</ATag>
         <template v-if="!basic">
           <ATag>{{scopes[item.scope]}}</ATag><ATag v-if="item.private" color="orange">私有种子</ATag>
+          <ATag v-if="item.unverified" color="orange">未校验</ATag>
           <ATag v-for="tag in item.tags" :key="tag" color="purple">{{tag}}</ATag>
         </template>
       </ASpace>
@@ -56,7 +57,7 @@ const extras:Action[]=['reclassify','hide','block']
           <ADropdown trigger="click" @select="v=>emit('manage',v as Action)">
             <AButton title="更多操作" aria-label="更多操作"><template #icon><IconMore/></template></AButton>
             <template #content>
-              <ADoption v-for="key in extras" :key="key" :value="key">{{actions[key].name}}</ADoption>
+              <ADoption v-for="key in extras" :key="key" :value="key" :class="{destructive:key==='delete'}">{{actions[key].name}}</ADoption>
             </template>
           </ADropdown>
         </template>

@@ -26,6 +26,7 @@ func (a api) torrentQuery(file *gql.Object) *gql.Object {
 	tag := gqlObject("SuggestedTag", gql.Fields{"name": {Type: gql.String}, "count": {Type: gql.Int}})
 	suggestions := gqlObject("TorrentSuggestTagsResult", gql.Fields{"suggestions": {Type: gql.NewList(tag)}})
 	return gqlObject("TorrentQuery", gql.Fields{
+		"metrics":     a.metricsField(false),
 		"files":       {Type: files, Args: gql.FieldConfigArgument{"input": {Type: gql.NewNonNull(filesInput)}}, Resolve: a.resolveFiles},
 		"listSources": {Type: sources, Args: gql.FieldConfigArgument{"scope": {Type: gql.String}}, Resolve: a.resolveSuggestions},
 		"suggestTags": {Type: suggestions, Args: gql.FieldConfigArgument{"input": {Type: suggestInput}}, Resolve: a.resolveSuggestions},
@@ -124,7 +125,6 @@ func (a api) resolveFiles(r gql.ResolveParams) (any, error) {
 }
 
 func (a api) torrentMutation() *gql.Object {
-	void := gql.NewScalar(gql.ScalarConfig{Name: "Void", Serialize: func(any) any { return nil }})
 	hashes := gql.NewList(gql.NewNonNull(hashType))
 	tags := gql.NewList(gql.NewNonNull(gql.String))
 	fields := gql.Fields{}
@@ -134,13 +134,14 @@ func (a api) torrentMutation() *gql.Object {
 			args["infoHashes"].Type = gql.NewNonNull(hashes)
 			args["tagNames"].Type = gql.NewNonNull(tags)
 		}
-		fields[name] = &gql.Field{Type: void, Args: args, Resolve: a.resolveChange}
+		fields[name] = &gql.Field{Type: voidType, Args: args, Resolve: a.resolveChange}
 	}
-	input := gqlInput("TorrentReprocessInput", gql.InputObjectConfigFieldMap{
-		"scope": {Type: gql.String}, "infoHashes": {Type: gql.NewNonNull(hashes)}, "classifierRematch": {Type: gql.Boolean},
-		"classifierWorkflow": {Type: gql.String}, "apisDisabled": {Type: gql.Boolean}, "localSearchDisabled": {Type: gql.Boolean},
-	})
-	fields["reprocess"] = &gql.Field{Type: void, Args: gql.FieldConfigArgument{"input": {Type: gql.NewNonNull(input)}}, Resolve: a.resolveChange}
+	input := gqlReprocessFields()
+	input["infoHashes"] = &gql.InputObjectFieldConfig{Type: gql.NewNonNull(hashes)}
+	fields["reprocess"] = gqlWithInput(voidType, gqlInput("TorrentReprocessInput", input), a.resolveChange)
+	fields["delete"] = &gql.Field{Type: voidType, Args: gql.FieldConfigArgument{
+		"scope": {Type: gql.String}, "infoHashes": {Type: gql.NewNonNull(hashes)},
+	}, Resolve: a.resolveChange}
 	return gqlObject("TorrentMutation", fields)
 }
 
@@ -155,9 +156,6 @@ func (a api) resolveChange(r gql.ResolveParams) (any, error) {
 	args := r.Args
 	if r.Info.FieldName == "reprocess" {
 		args, _ = r.Args["input"].(gqlMap)
-		if workflow, _ := args["classifierWorkflow"].(string); workflow != "" {
-			return nil, errors.New("classifier workflows are not supported")
-		}
 	}
 	params, err := gqlPage(args)
 	if err != nil {
@@ -166,7 +164,10 @@ func (a api) resolveChange(r gql.ResolveParams) (any, error) {
 	if len(params.Hashes) == 0 {
 		return nil, errors.New("explicit infoHashes are required")
 	}
-	change := model.Change{Scope: params.Scope, Tags: gqlList(args["tagNames"])}
+	change := model.Change{Scope: params.Scope}
+	if args["tagNames"] != nil {
+		change.Tags = gqlList(args["tagNames"])
+	}
 	switch r.Info.FieldName {
 	case "putTags":
 		change.Action = "add_tags"
@@ -176,6 +177,14 @@ func (a api) resolveChange(r gql.ResolveParams) (any, error) {
 		change.Action = "remove_tags"
 	case "reprocess":
 		change.Action = "reclassify"
+		change.Reprocess, err = gqlReprocessOptions(args)
+		if err != nil {
+			return nil, err
+		}
+	case "delete":
+		change.Action = "delete"
+	default:
+		return nil, errors.New("unknown operation")
 	}
 	// Resolve every supplied v1/v2 hash in one query. An unknown or ambiguous
 	// hash aborts the entire command before any changes are written.
@@ -203,7 +212,7 @@ func (a api) resolveChange(r gql.ResolveParams) (any, error) {
 		change.IDs = append(change.IDs, id)
 	}
 	if change.Validate() != nil {
-		return nil, errors.New("invalid tag or hash list")
+		return nil, errors.New("invalid request")
 	}
 	if _, err := svc.Manage(r.Context, change); err != nil {
 		return nil, errors.New("update not confirmed")

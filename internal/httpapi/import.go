@@ -66,14 +66,15 @@ func lineImport(raw []byte, scope string) (model.Import, error) {
 	}
 	var item struct {
 		model.Hint
-		Scope    string `json:"scope"`
-		InfoHash string `json:"infoHash"`
-		Hash     string `json:"hash"`
-		Name     string `json:"name"`
-		Magnet   string `json:"magnet"`
-		Size     uint64 `json:"size"`
-		Source   string `json:"source"`
-		Private  bool   `json:"private"`
+		Scope      string `json:"scope"`
+		InfoHash   string `json:"infoHash"`
+		InfoHashV2 string `json:"infoHashV2"`
+		Hash       string `json:"hash"`
+		Name       string `json:"name"`
+		Magnet     string `json:"magnet"`
+		Size       uint64 `json:"size"`
+		Source     string `json:"source"`
+		Private    bool   `json:"private"`
 	}
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return m, errors.New("需提供磁力链接或单行 JSON 记录")
@@ -85,6 +86,10 @@ func lineImport(raw []byte, scope string) (model.Import, error) {
 		return m, errors.New("名称或来源无效")
 	}
 	m.Name, m.TotalSize, m.Private = item.Name, item.Size, item.Private
+	m.HashV2 = strings.ToLower(item.InfoHashV2)
+	if m.HashV2 != "" && (len(m.HashV2) != 64 || !validHash(m.HashV2)) {
+		return m, errors.New("无效的 v2 哈希")
+	}
 	if item.Hint.HasValues() {
 		if data, err := json.Marshal(item.Hint); err != nil || len(data) > 16384 || len(item.ImportID) > 128 {
 			return m, errors.New("导入提示过长")
@@ -126,6 +131,16 @@ func (a api) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	index := r.URL.Query().Get("index")
+	if index != "" && index != "true" && index != "false" {
+		problem(w, 400, "index 应为 true 或 false")
+		return
+	}
+	direct := index == "true" || index == "" && r.URL.Path == "/import" && media == "application/json" && a.backend.Stats().Mode == "full"
+	if direct && a.backend.Stats().Mode == "basic" {
+		problem(w, 400, "基本模式不支持直接收录 JSON")
+		return
+	}
 	var input io.Reader = r.Body
 	if media == "multipart/form-data" {
 		mr, err := r.MultipartReader()
@@ -224,6 +239,7 @@ func (a api) upload(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			attachImportID(&m, importID)
+			m.Index = direct && m.Magnet == ""
 			if !supportsBatch {
 				if !commit(m, line) {
 					return

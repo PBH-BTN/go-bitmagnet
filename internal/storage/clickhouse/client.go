@@ -131,7 +131,7 @@ func (c *Client) RepairAliases(ctx context.Context) error {
 }
 
 var statements = map[string]string{
-	"meta":   "INSERT INTO torrent_meta (scope,torrent_id,v1,has_v2,name,category,total_size,file_count,is_private,paths,sizes,media)",
+	"meta":   "INSERT INTO torrent_meta (scope,torrent_id,v1,has_v2,name,category,total_size,file_count,is_private,paths,sizes,media,initial_tags,initial_enriched_at)",
 	"edit":   "INSERT INTO torrent_edits (scope,torrent_id,v1,has_v2,revision,tags,hidden,blocked,edited_category,edited_media,enriched_at)",
 	"seen":   "INSERT INTO torrent_seen (scope,torrent_id,source,first_seen,last_seen)",
 	"health": "INSERT INTO torrent_health (scope,torrent_id,source,observed,seeders,leechers)",
@@ -150,6 +150,9 @@ func (c *Client) Insert(ctx context.Context, kind string, items []model.Torrent)
 		return nil
 	}
 	q, ok := statements[kind]
+	if kind == "import" && !c.basic {
+		q, ok = strings.Replace(statements["meta"], "torrent_meta", "torrent_imported", 1), true
+	}
 	if c.basic {
 		if kind != "meta" {
 			return errors.New("basic mode only accepts basic rows")
@@ -185,7 +188,7 @@ func (c *Client) Insert(ctx context.Context, kind string, items []model.Torrent)
 			return e
 		}
 		switch kind {
-		case "meta":
+		case "meta", "import":
 			v1, e := hex.DecodeString(t.V1)
 			if e != nil {
 				return e
@@ -196,7 +199,7 @@ func (c *Client) Insert(ctx context.Context, kind string, items []model.Torrent)
 				paths[i] = f.Path
 				sizes[i] = f.Size
 			}
-			err = batch.Append(t.Scope, string(id), string(v1), bit(t.V2 != ""), t.Name, t.Category, t.TotalSize, t.FileCount, bit(t.Private), paths, sizes, mediaTuple(t.Media))
+			err = batch.Append(t.Scope, string(id), string(v1), bit(t.V2 != ""), t.Name, t.Category, t.TotalSize, t.FileCount, bit(t.Private), paths, sizes, mediaTuple(t.Media), t.Tags, t.EnrichedAt)
 		case "edit":
 			v1, e := hex.DecodeString(t.V1)
 			if e != nil {

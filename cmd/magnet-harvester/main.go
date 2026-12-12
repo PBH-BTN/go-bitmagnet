@@ -47,11 +47,18 @@ func execute(ctx context.Context, args []string) error {
   worker list                 List worker keys
   worker run --keys=http_server,queue_server,dht_crawler,i2p
                               Start selected configured workers
-  config check | config show  Validate or print redacted settings
+  config check | config show [--format yaml|json|table]
+                              Validate or print redacted settings
   migrate | repair-aliases    Manage ClickHouse schema or rebuild v1 lookup
-  reprocess public|i2p        Re-run classification on one index
+  process --infoHash HASH [--server URL]
+                              Reclassify selected hashes
+  reprocess [--scope public|i2p] [--server URL]
+                              Queue a batch, use --help for filters
+  reprocess public|i2p        Re-run classification locally on one index
   classify NAME               Test local rules without database or network
   password-hash               Read a password from stdin and output a bcrypt hash
+  classifier show | classifier schema [--format yaml|json]
+                              Print workflow source or structural schema
   network check               Initialize transports and check DHT sockets
   network tailscale login NAME
   network tailscale exits NAME`)
@@ -90,12 +97,51 @@ func execute(ctx context.Context, args []string) error {
 	}
 	if cfg.Mode == "full" {
 		// Validate rules and TMDB credentials without establishing a connection.
-		engine, e := classifier.New(classifier.Options{RulesFile: cfg.Classifier.RulesFile, TMDBKey: cfg.Classifier.TMDBKey, Language: cfg.Classifier.Language, Client: &http.Client{Transport: &http.Transport{}}})
+		opts := ingest.ClassifierOptions(cfg)
+		opts.TMDBKey, opts.Client = cfg.Classifier.TMDBKey, &http.Client{Transport: &http.Transport{}}
+		engine, e := classifier.New(opts)
 		if e != nil {
 			return e
 		}
+		if strings.Join(a, " ") == "classifier show" {
+			data, err := engine.SourceYAML()
+			if err == nil {
+				_, err = os.Stdout.Write(data)
+			}
+			return err
+		}
+		if len(a) > 1 && a[0] == "classifier" && (a[1] == "show" || a[1] == "schema") {
+			return classifierCommand(engine, a[1:], os.Stdout)
+		}
 		if len(a) > 1 && a[0] == "classify" {
-			return json.NewEncoder(os.Stdout).Encode(engine.Classify(model.Torrent{Name: strings.Join(a[1:], " ")}))
+			d, err := engine.Evaluate(ctx, model.Torrent{Name: strings.Join(a[1:], " "), Scope: "public"})
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(struct {
+				model.Media
+				Tags   []string `json:"tags,omitempty"`
+				Delete bool     `json:"delete,omitempty"`
+				Enrich bool     `json:"enrich"`
+			}{d.Media, d.Tags, d.Delete, d.Enrich})
+		}
+	}
+	if len(a) > 0 {
+		switch a[0] {
+		case "process", "reprocess":
+			return processingCommand(ctx, cfg, a, os.Stdout)
+		case "classifier", "classify":
+			if cfg.Mode == "basic" {
+				return errors.New("classifier requires full mode")
+			}
+		case "config":
+			if len(a) > 2 && a[1] == "show" {
+				return configOutput(cfg, *file, a[2:], os.Stdout)
+			}
+		case "worker":
+			if len(a) > 2 && a[1] == "list" {
+				return workerOutput(a[2:], os.Stdout)
+			}
 		}
 	}
 	switch strings.Join(a, " ") {
@@ -110,25 +156,6 @@ func execute(ctx context.Context, args []string) error {
 		return e
 	case "migrate":
 		return clickhouse.Migrate(ctx, cfg.ClickHouse)
-	case "reprocess public", "reprocess i2p":
-		if cfg.Mode != "full" {
-			return errors.New("reprocessing requires full mode")
-		}
-		if e := clickhouse.Migrate(ctx, cfg.ClickHouse); e != nil {
-			return e
-		}
-		db, e := clickhouse.Open(cfg.ClickHouse)
-		if e != nil {
-			return e
-		}
-		defer db.Close()
-		service, e := ingest.Open(cfg, db)
-		if e != nil {
-			return e
-		}
-		n, e := service.Reprocess(ctx, a[1], false)
-		fmt.Printf("reclassified %d records\n", n)
-		return errors.Join(e, service.Close(ctx))
 	case "repair-aliases":
 		db, e := clickhouse.Open(cfg.ClickHouse)
 		if e != nil {
@@ -193,12 +220,13 @@ func selectWorkers(c *config.Config, args []string) error {
 		c.Server.Listen = ""
 	}
 	if !enabled["queue_server"] {
+		c.DisableJobs = true
 		c.Classifier.AutoBackfill = false
 		c.Classifier.TMDBKey = ""
 	}
 	c.Crawler.Enabled = enabled["dht_crawler"]
 	c.I2P.Enabled = enabled["i2p"]
-	if c.Server.Listen == "" && !c.Crawler.Enabled && !c.I2P.Enabled && (c.Mode == "basic" || !c.Classifier.AutoBackfill && c.Classifier.TMDBKey == "") {
+	if c.Server.Listen == "" && !c.Crawler.Enabled && !c.I2P.Enabled && (c.Mode == "basic" || c.DisableJobs) {
 		return errors.New("no active workers selected")
 	}
 	return nil
@@ -330,6 +358,16 @@ func run(parent context.Context, c config.Config) error {
 	})
 	listen(c.Server.Listen, httpapi.NewWithAuth(service, c.Server))
 	listen(c.Metrics.Listen, httpapi.NewMetricsWithAuth(service, c.Server))
+	if c.Mode == "full" && !c.DisableJobs {
+		workers.Go(func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-gate.ready:
+			}
+			supervise(ctx, "queue_server", service.RunJobs)
+		})
+	}
 	if c.Mode == "full" && (c.Classifier.AutoBackfill || c.Classifier.TMDBKey != "") {
 		workers.Go(func() {
 			select {

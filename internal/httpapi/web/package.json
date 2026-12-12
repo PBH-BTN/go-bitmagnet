@@ -8,6 +8,8 @@
   },
   "dependencies": {
     "@arco-design/web-vue": "^2.59.0",
+    "echarts": "^6.1.0",
+    "graphql": "^16.15.0",
     "vue": "3.5.22"
   },
   "devDependencies": {

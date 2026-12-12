@@ -77,6 +77,35 @@ func TestTorznabModes(t *testing.T) {
 	}
 }
 
+func TestTorznabExtendedSearch(t *testing.T) {
+	db := compatFixture()
+	row := &db.result.Items[0]
+	row.ContentType = "movie"
+	row.Name = "Example_3DSBS_2024"
+	h := New(db, "")
+	get := func(q string) string { return request(h, "GET", "/torznab/api?"+q, "", "").Body.String() }
+	if feed := get("t=movie&cat=2060"); !strings.Contains(feed, `name="category" value="2060"`) || len(db.query.AnyOf) != 1 || !db.query.AnyOf[0].Video3D {
+		t.Fatal(feed, db.query)
+	}
+	if data := compatGraphQL(t, h, `{torrentContent{search{items{video3d}}}}`, nil, "", false); !strings.Contains(data, `"video3d":"V3DSBS"`) {
+		t.Fatal(data)
+	}
+	row.Name = "Example_3DModel"
+	if strings.Contains(get("t=search"), `name="category" value="2060"`) {
+		t.Fatal("partial token classified as 3D")
+	}
+	for q, want := range map[string]string{"t=audio&artist=Artist&album=Album": "Artist Album", "t=book&author=Author&title=Title": "Author Title", "t=music&q=Song&album=Album": "Song"} {
+		if feed := get(q); !strings.Contains(feed, "<rss") || db.query.Query != want {
+			t.Fatal(feed, db.query)
+		}
+	}
+	for _, q := range []string{"t=tvsearch&tvdbid=123", "t=tvsearch&ep=1&ep=2", "t=movie&imdbid=123&imdbid=222", "t=search&scope=public&scope=i2p"} {
+		if feed := get(q); !strings.Contains(feed, `code="201"`) {
+			t.Fatal(feed)
+		}
+	}
+}
+
 func TestTorznabBasic(t *testing.T) {
 	db := compatFixture()
 	db.mode = "basic"

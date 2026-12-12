@@ -1,0 +1,135 @@
+name: Build and package
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  web:
+    name: Build Vue console
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: internal/httpapi/web/package-lock.json
+      - name: Install, type-check and bundle
+        working-directory: internal/httpapi/web
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+          test -s dist/index.html
+          test -s dist/assets/licenses.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: go-bitmagnet-web
+          path: internal/httpapi/web/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  binaries:
+    name: Build ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    needs: web
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux, windows, darwin]
+        arch: [amd64, arm64]
+    env:
+      CGO_ENABLED: '0'
+      PACKAGE: go-bitmagnet-${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Replace checked-in bundle
+        run: rm -rf internal/httpapi/web/dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: go-bitmagnet-web
+          path: internal/httpapi/web/dist
+      - name: Compile full binary
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p "build/$PACKAGE"
+          exe="magnet-harvester$(go env GOEXE)"
+          go build -mod=readonly -trimpath -ldflags="-s -w" -o "build/$PACKAGE/$exe" ./cmd/magnet-harvester
+          cp -R config.example.yml README.md docs "build/$PACKAGE/"
+          cp internal/classifier/bitmagnet.LICENSE internal/httpapi/web/dist/assets/licenses.txt "build/$PACKAGE/"
+      - name: Archive with checksums
+        run: |
+          cd "build/$PACKAGE"
+          sha256sum magnet-harvester* > SHA256SUMS
+          cd ..
+          if [[ "$PACKAGE" == *-windows-* ]]; then
+            zip -qr "../$PACKAGE.zip" "$PACKAGE"
+          else
+            tar czf "../$PACKAGE.tar.gz" "$PACKAGE"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            ${{ env.PACKAGE }}.tar.gz
+            ${{ env.PACKAGE }}.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  image:
+    name: Package Docker image
+    runs-on: ubuntu-latest
+    needs: binaries
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: go-bitmagnet-linux-amd64
+      - name: Build and export linux/amd64 image
+        run: |
+          tar xzf go-bitmagnet-linux-amd64.tar.gz
+          (cd go-bitmagnet-linux-amd64 && sha256sum -c SHA256SUMS)
+          mkdir -p bin
+          cp go-bitmagnet-linux-amd64/magnet-harvester bin/magnet-harvester-linux-amd64
+          docker build --build-arg ARTIFACT_STAGE=prebuilt -t go-bitmagnet:local .
+          docker save go-bitmagnet:local | gzip -1 > go-bitmagnet-docker-amd64.tar.gz
+          sha256sum go-bitmagnet-docker-amd64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: go-bitmagnet-docker-amd64
+          path: |
+            go-bitmagnet-docker-amd64.tar.gz
+            SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

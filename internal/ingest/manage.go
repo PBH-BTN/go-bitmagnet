@@ -50,14 +50,6 @@ func (s *Service) ReloadBlocks(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) reclassify(t *model.Torrent) {
-	if t.BaseCategory != "" {
-		t.Category = t.BaseCategory
-	}
-	t.Media = s.engine.Classify(*t)
-	t.EnrichedAt = 0
-}
-
 func (s *Service) apply(t *model.Torrent, ch model.Change) error {
 	switch ch.Action {
 	case "hide":
@@ -77,8 +69,6 @@ func (s *Service) apply(t *model.Torrent, ch model.Change) error {
 			t.ContentType = ch.ContentType
 			t.TMDBID, t.IMDBID, t.Overview, t.PosterPath, t.Genres, t.EnrichedAt = 0, "", "", "", nil, 0
 		}
-	case "reclassify":
-		s.reclassify(t)
 	case "add_tags", "remove_tags", "set_tags":
 		tags := map[string]bool{}
 		if ch.Action != "set_tags" {
@@ -121,6 +111,21 @@ func (s *Service) Manage(ctx context.Context, ch model.Change) (int, error) {
 	if len(r.Items) != len(ch.IDs) {
 		return 0, model.ErrNotFound
 	}
+	if ch.Action == "delete" {
+		if err := s.deleteRows(ctx, r.Items); err != nil {
+			return 0, err
+		}
+		return len(r.Items), nil
+	}
+	if ch.Action == "reclassify" {
+		if s.engine.ValidateReprocess(ch.Reprocess) != nil {
+			return 0, model.ErrInvalid
+		}
+		if err := s.reprocessRows(ctx, r.Items, ch.Reprocess); err != nil {
+			return 0, err
+		}
+		return len(r.Items), nil
+	}
 	for i := range r.Items {
 		if err = s.apply(&r.Items[i], ch); err != nil {
 			return 0, err
@@ -156,7 +161,17 @@ func (s *Service) save(ctx context.Context, rows []model.Torrent) error {
 	for i := range rows {
 		rows[i].Revision = max(now, rows[i].Revision+1)
 	}
-	return s.Catalog.Insert(ctx, "edit", rows)
+	if err := s.Catalog.Insert(ctx, "edit", rows); err != nil {
+		return err
+	}
+	for _, t := range rows {
+		if t.Hidden || t.Blocked {
+			s.local.reset()
+			break
+		}
+		s.local.remember(t)
+	}
+	return nil
 }
 
 // Keyset pagination keeps a stable cursor as the unclassified set shrinks.
@@ -165,25 +180,22 @@ func (s *Service) Reprocess(ctx context.Context, scope string, missingOnly bool)
 		return 0, model.ErrInvalid
 	}
 	n := 0
-	q := model.Search{Scope: scope, Sort: "id", Visibility: "all", IncludeFiles: true, Limit: 100, Unclassified: missingOnly}
+	opts := model.BatchOptions{Scope: scope, Orphans: missingOnly}
+	var cursor string
+	created := time.Now().UTC()
 	for ctx.Err() == nil {
-		s.edits.Lock()
-		r, err := s.Search(ctx, q)
-		if err == nil {
-			for i := range r.Items {
-				s.reclassify(&r.Items[i])
-			}
-			err = s.save(ctx, r.Items)
-		}
-		s.edits.Unlock()
+		next, count, done, err := s.process(ctx, opts, created, cursor, 100)
 		if err != nil {
 			return n, err
 		}
-		n += len(r.Items)
-		if !r.HasMore || len(r.Items) == 0 {
+		n += count
+		if done {
 			return n, nil
 		}
-		q.AfterID = r.Items[len(r.Items)-1].ID
+		if next <= cursor {
+			return n, model.ErrInvalid
+		}
+		cursor = next
 	}
 	return n, ctx.Err()
 }

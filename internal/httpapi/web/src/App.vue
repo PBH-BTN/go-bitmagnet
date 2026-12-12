@@ -1,13 +1,17 @@
 <script setup lang="ts">
 import { Alert as AAlert, Badge as ABadge, Button as AButton, Card as ACard, Form as AForm, FormItem as AFormItem, Input as AInput, InputPassword as AInputPassword, Layout as ALayout, LayoutContent as ALayoutContent, LayoutHeader as ALayoutHeader, Space as ASpace, Spin as ASpin, TabPane as ATabPane, Tabs as ATabs, Tag as ATag, TypographyTitle as ATypographyTitle } from '@arco-design/web-vue'
-import { IconApps, IconDashboard, IconLock, IconPoweroff, IconRefresh, IconSafe, IconUpload, IconUser } from '@arco-design/web-vue/es/icon'
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { IconApps, IconBarChart, IconCode, IconDashboard, IconLock, IconOrderedList, IconPoweroff, IconRefresh, IconSafe, IconUpload, IconUser } from '@arco-design/web-vue/es/icon'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref } from 'vue'
 import mark from './mark.svg'
 import { message, type Scope, type Status, type Session, type Receipt } from './catalog'
 import { defaults, toParams, type Fields } from './filters'
 import Dashboard from './Dashboard.vue'
 import CatalogView from './CatalogView.vue'
 import Upload from './Upload.vue'
+
+const MetricsView=defineAsyncComponent(()=>import('./MetricsView.vue'))
+const QueueView=defineAsyncComponent(()=>import('./QueueView.vue'))
+const GraphQLView=defineAsyncComponent(()=>import('./GraphQLView.vue'))
 
 const account=ref<Session>({authenticated:false,role:'',token_enabled:true,password_enabled:false})
 const basic=computed(()=>(status.value?.mode || account.value.mode)==='basic')
@@ -26,8 +30,9 @@ const samplesAt=ref<number[]>([])
 const scope=ref<Scope>('public')
 const catalog=ref<InstanceType<typeof CatalogView>>()
 const dashboard=ref<InstanceType<typeof Dashboard>>()
-const active=ref<'catalog'|'status'>(location.hash==='#status'?'status':'catalog')
-let lastCatalog=active.value==='catalog'?location.hash:''
+type Route='catalog'|'status'|'history'|'queue'|'graphql'
+const active=ref<Route>('catalog')
+let lastCatalog=''
 let interval=0, epoch=0, legacy=false
 
 function resetSession(clearLocation:boolean) {
@@ -130,7 +135,10 @@ async function authenticate(initial=false){
   }finally{
     checking.value=false
     ready.value=true
-    if(account.value.authenticated && !status.value)void poll()
+    if(account.value.authenticated){
+      handleBack()
+      if(!status.value)void poll()
+    }
   }
 }
 
@@ -146,12 +154,12 @@ async function logout(){
   finally{checking.value=false}
 }
 
-function showStatus() {
-  if(active.value==='status')return
-  lastCatalog=location.hash
-  history.pushState(null,'','#status')
-  active.value='status'
-  void poll()
+function show(route:Exclude<Route,'catalog'>) {
+  if(active.value===route)return
+  if(active.value==='catalog')lastCatalog=location.hash
+  history.pushState(null,'','#'+route)
+  active.value=route
+  if(route==='status'||route==='queue')void poll()
 }
 function showCatalog(fields?:Fields) {
   if(!fields && active.value==='catalog')return
@@ -161,6 +169,9 @@ function showCatalog(fields?:Fields) {
 }
 function handleBack() {
   if(location.hash==='#status')active.value='status'
+  else if(location.hash==='#graphql')active.value='graphql'
+  else if(!basic.value&&location.hash==='#history')active.value='history'
+  else if(!basic.value&&admin.value&&location.hash==='#queue')active.value='queue'
   else {
     active.value='catalog'
     catalog.value?.readURL()
@@ -215,7 +226,10 @@ onUnmounted(()=>{
         <div class="brand"><img :src="mark" alt="" width="34" height="34"/>MagnetHarvester</div>
         <ASpace class="nav" :size="4">
           <AButton :type="active==='catalog'?'secondary':'text'" @click="showCatalog()"><template #icon><IconApps/></template>种子索引</AButton>
-          <AButton :type="active==='status'?'secondary':'text'" @click="showStatus"><template #icon><IconDashboard/></template>运行状态</AButton>
+          <AButton :type="active==='status'?'secondary':'text'" @click="show('status')"><template #icon><IconDashboard/></template>运行状态</AButton>
+          <AButton v-if="!basic" :type="active==='history'?'secondary':'text'" @click="show('history')"><template #icon><IconBarChart/></template>历史统计</AButton>
+          <AButton v-if="!basic&&admin" :type="active==='queue'?'secondary':'text'" @click="show('queue')"><template #icon><IconOrderedList/></template>任务队列</AButton>
+          <AButton class="graphql-btn" :type="active==='graphql'?'secondary':'text'" title="GraphQL 控制台" aria-label="GraphQL" @click="show('graphql')"><template #icon><IconCode/></template>GraphQL</AButton>
         </ASpace>
         <ABadge class="health" :status="badStatus||status&&!status.database_ok?'danger':status?'success':'processing'"
           :text="badStatus?'服务离线':!status?'连接中':status.database_ok?'ClickHouse 已连接':'数据库离线'"/>
@@ -235,6 +249,9 @@ onUnmounted(()=>{
           <AAlert v-if="badStatus" type="warning">服务连接中断，实时数据暂不可用。</AAlert>
           <Dashboard v-if="status" ref="dashboard" :data="status" :samples="recent" :timestamps="samplesAt" :initial="scope" :api="api" :basic="basic" @explore="showCatalog"/>
         </template>
+        <MetricsView v-else-if="active==='history'&&!basic" :initial="scope" :api="api"/>
+        <GraphQLView v-else-if="active==='graphql'" :api="api" :admin="admin" :basic="basic"/>
+        <QueueView v-else-if="active==='queue'&&admin&&!basic" :initial="scope" :api="api" :enabled="status?.processor_enabled"/>
         <CatalogView v-else ref="catalog" :admin="admin" :basic="basic" :api="api" @upload="upload=true" @network="scope=$event"/>
       </div>
     </ALayoutContent>

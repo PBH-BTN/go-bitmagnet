@@ -14,6 +14,8 @@ server:
   reader_token: ""
   session_minutes: 720
   secure_cookie: false
+  # Optional profiling endpoints, accessible only to authenticated admins.
+  pprof: false
 metrics:
   # /metrics is also served on the main port.
   listen: ""
@@ -49,6 +51,14 @@ writer:
     retry_interval_ms: 1000
     max_retry_interval_ms: 60000
 classifier:
+  # Leave empty for local classification. "bitmagnet" runs the bundled upstream workflow.
+  workflow: ""
+  workflow_files: []
+  keywords: {}
+  extensions: {}
+  flags: {}
+  delete_xxx: false
+  local_cache_size: 4096
   # Empty key keeps all classification local. Set network.routes.http explicitly for TMDB.
   rules_file: ""
   tmdb_key: ""

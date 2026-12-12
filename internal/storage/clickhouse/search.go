@@ -97,6 +97,8 @@ func keys(s model.Search) (predicates, error) {
 		if len(aliases) > 0 {
 			union = append(union, "torrent_id IN (SELECT torrent_id FROM torrent_alias_v1 WHERE scope=? AND v1_digest IN (SELECT arrayJoin(arrayMap(h -> unhex(h),?))))")
 			args = append(args, s.Scope, aliases)
+			union = append(union, "torrent_id IN (SELECT torrent_id FROM torrent_imported FINAL WHERE scope=? AND v1 IN (SELECT arrayJoin(arrayMap(h -> unhex(h),?))))")
+			args = append(args, s.Scope, aliases)
 		}
 		p.add("("+strings.Join(union, " OR ")+")", args...)
 	}
@@ -125,6 +127,12 @@ func searchPlan(s model.Search) (string, []any, error) {
 	}
 	if s.Unclassified {
 		p.add("media.content_type=''")
+	}
+	if len(s.ContentTypes) > 0 {
+		p.add("media.content_type IN (?)", s.ContentTypes)
+	}
+	if !s.CreatedBefore.IsZero() {
+		p.add("first_at<=fromUnixTimestamp64Milli(?)", s.CreatedBefore.UnixMilli())
 	}
 	if s.EnrichBefore != 0 {
 		p.add("enriched_at<?", s.EnrichBefore)
@@ -175,6 +183,9 @@ func searchPlan(s model.Search) (string, []any, error) {
 			group.choice("media.content_type", f.ContentType)
 			group.choice("category", f.Category)
 			group.choice("media.resolution", f.Resolution)
+			if f.Video3D {
+				group.add("match(replaceAll(name,'_',' '),?)", `(?i)\b3d(?:sbs|ou)?\b`)
+			}
 			alternatives = append(alternatives, "("+group.sql()+")")
 			args = append(args, group.args...)
 		}
@@ -182,29 +193,8 @@ func searchPlan(s model.Search) (string, []any, error) {
 	}
 	q := strings.TrimSpace(s.Query)
 	if !isHash(q) && q != "" {
-		for i, part := range strings.Split(q, "\"") {
-			terms := strings.Fields(part)
-			if i%2 == 1 {
-				terms = []string{strings.TrimSpace(part)}
-			}
-			for _, term := range terms {
-				if term == "" {
-					continue
-				}
-				neg := ""
-				if i%2 == 0 && strings.HasPrefix(term, "-") && len(term) > 1 {
-					neg = "NOT "
-					term = term[1:]
-				}
-				escaped := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term) + "%"
-				expr := "name_query LIKE lowerUTF8(normalizeUTF8NFKC(?)) OR lowerUTF8(normalizeUTF8NFKC(media.title)) LIKE lowerUTF8(normalizeUTF8NFKC(?))"
-				args := []any{escaped, escaped}
-				if s.Files {
-					expr += " OR arrayExists(x -> positionCaseInsensitiveUTF8(x,?)>0,paths)"
-					args = append(args, term)
-				}
-				p.add(neg+"("+expr+")", args...)
-			}
+		if e := p.text(q, false, s.Files); e != nil {
+			return "", nil, e
 		}
 	}
 	fileCols := ""
@@ -214,14 +204,19 @@ func searchPlan(s model.Search) (string, []any, error) {
 	// Materialize the winning row of every versioned stream before applying mutable filters.
 	// PREWHERE on an old edit would resurrect hidden entries.
 	common := fmt.Sprintf(` FROM (
- SELECT torrent_id,v1,has_v2,name,name_query,base_category,
+ SELECT torrent_id,v1,has_v2,name,name_query,base_category,unverified,
   if(revision=0,base_category,edited_category) AS category,
   if(revision=0,base_media,edited_media) AS media,
   total_size,file_count,is_private,first_at,last_at,src,sources,observed_at,sd,lc,retained,
-  revision,tags,hidden,blocked,enriched_at%[2]s
+  revision,if(revision=0,initial_tags,edited_tags) AS tags,hidden,blocked,
+  if(revision=0,initial_enriched_at,edited_enriched_at) AS enriched_at%[2]s
  FROM (SELECT torrent_id,v1,has_v2,name,name_query,category AS base_category,media AS base_media,
- total_size,file_count,is_private,retained%[2]s FROM torrent_meta FINAL WHERE %[1]s) AS m
- LEFT JOIN (SELECT torrent_id,revision,tags,hidden,blocked,edited_category,edited_media,enriched_at
+ total_size,file_count,is_private,retained,initial_tags,initial_enriched_at,toUInt8(0) AS unverified%[2]s FROM torrent_meta FINAL WHERE %[1]s
+ UNION ALL SELECT torrent_id,v1,has_v2,name,name_query,category,media,total_size,file_count,is_private,retained,initial_tags,initial_enriched_at,toUInt8(1)%[2]s
+ FROM torrent_imported FINAL WHERE %[1]s
+ AND torrent_id NOT IN (SELECT torrent_id FROM torrent_meta WHERE scope=? AND torrent_id IN (SELECT torrent_id FROM torrent_imported WHERE scope=?))
+ AND v1 NOT IN (SELECT v1_digest FROM torrent_alias_v1 WHERE scope=? AND v1_digest IN (SELECT v1 FROM torrent_imported WHERE scope=? AND length(v1)=20))) AS m
+ LEFT JOIN (SELECT torrent_id,revision,tags AS edited_tags,hidden,blocked,edited_category,edited_media,enriched_at AS edited_enriched_at
    FROM torrent_edits FINAL WHERE %[1]s) AS e USING(torrent_id)
  LEFT JOIN (SELECT torrent_id,min(first_seen) AS first_at,max(last_seen) AS last_at,
    argMax(source,last_seen) AS src,groupUniqArray(source) AS sources FROM torrent_seen WHERE %[1]s GROUP BY torrent_id) AS s USING(torrent_id)
@@ -229,7 +224,10 @@ func searchPlan(s model.Search) (string, []any, error) {
    argMax(leechers,observed) AS lc FROM torrent_health WHERE %[1]s GROUP BY torrent_id) AS h USING(torrent_id)
  ) AS catalog WHERE %[3]s`, key.sql(), fileCols, p.sql())
 	var args []any
-	for range 4 {
+	args = append(args, key.args...)
+	args = append(args, key.args...)
+	args = append(args, s.Scope, s.Scope, s.Scope, s.Scope)
+	for range 3 {
 		args = append(args, key.args...)
 	}
 	return common, append(args, p.args...), nil
@@ -272,7 +270,7 @@ func (c *Client) Search(ctx context.Context, s model.Search) (model.Result, erro
 		cols = ",paths,sizes"
 	}
 	sql := `SELECT lower(hex(torrent_id)),lower(hex(v1)),has_v2,name,category,total_size,file_count,is_private,
- first_at,last_at,src,observed_at,sd,lc,base_category,toJSONString(media),revision,tags,hidden,blocked,enriched_at,sources,retained>0` +
+ first_at,last_at,src,observed_at,sd,lc,base_category,toJSONString(media),revision,tags,hidden,blocked,enriched_at,sources,retained>0,unverified` +
 		cols + common + fmt.Sprintf(" ORDER BY %s LIMIT %d OFFSET %d", order, s.Limit+1, s.Offset) + querySettings
 	rows, err := c.conn.Query(ctx, sql, args...)
 	if err != nil {
@@ -292,7 +290,7 @@ func (c *Client) Search(ctx context.Context, s model.Search) (model.Result, erro
 		var sizes []uint64
 		var media string
 		dst := []any{&t.ID, &t.V1, &v2, &t.Name, &t.Category, &t.TotalSize, &t.FileCount, &priv, &t.FirstSeen, &t.LastSeen, &t.Source, &at, &sd, &lc, &t.BaseCategory, &media, &t.Revision, &t.Tags, &hidden, &blocked, &t.EnrichedAt}
-		dst = append(dst, &t.Sources, &t.HasFilesInfo)
+		dst = append(dst, &t.Sources, &t.HasFilesInfo, &t.Unverified)
 		if s.IncludeFiles {
 			dst = append(dst, &paths, &sizes)
 		}

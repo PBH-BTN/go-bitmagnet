@@ -75,7 +75,11 @@ func (a api) manage(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "请检查操作类型、索引 ID 和标签")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	timeout := 30 * time.Second
+	if change.Action == "delete" || change.Action == "reclassify" {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	n, err := svc.Manage(ctx, change)
 	switch {

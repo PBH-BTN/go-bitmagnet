@@ -127,4 +127,38 @@ func TestClickHouse(t *testing.T) {
 	if r, e := c.Search(ctx, model.Search{Visibility: "blocked", Facets: true}); e != nil || r.Total != 1 || !r.Items[0].Blocked {
 		t.Fatal(r, e)
 	}
+	mquery := model.MetricQuery{StartTime: time.Unix(0, 0), EndTime: time.Unix(6000, 0), BucketDuration: "minute", Sources: []string{"dht"}}
+	b.LastSeen = time.Unix(4000, 0)
+	insert("seen", b)
+	buckets, err := c.TorrentMetrics(ctx, mquery)
+	if err != nil || len(buckets) != 1 || buckets[0].Count != 1 || !buckets[0].Updated || buckets[0].Bucket.Unix() != 3960 {
+		t.Fatal("metrics", buckets, err)
+	}
+	other := a
+	other.Scope = "i2p"
+	other.Name = "Demo_3DSBS.iso"
+	other.EnrichedAt = 1 << 62
+	insert("meta", other)
+	if result, e := c.Search(ctx, model.Search{Scope: "i2p", AnyOf: []model.Filter{{Video3D: true}}, CreatedBefore: time.Now()}); e != nil || len(result.Items) != 1 || len(result.Items[0].Tags) != 2 || result.Items[0].EnrichedAt != other.EnrichedAt {
+		t.Fatal(result, e)
+	}
+	if err := c.Delete(ctx, []model.Torrent{a}); err != nil {
+		t.Fatal("delete", err)
+	}
+	for _, table := range []string{"torrent_meta", "torrent_alias_v1", "torrent_health", "torrent_edits", "torrent_seen", "torrent_hints"} {
+		var count uint64
+		expr := "torrent_id=unhex(?)"
+		if table == "torrent_hints" {
+			expr = "hash=?"
+		}
+		if err := c.conn.QueryRow(ctx, "SELECT count() FROM "+table+" WHERE scope='public' AND "+expr, a.ID).Scan(&count); err != nil || count != 0 {
+			t.Fatal(table, count, err)
+		}
+	}
+	if _, e := c.Detail(ctx, "i2p", a.ID); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := c.Detail(ctx, "public", b.ID); e != nil {
+		t.Fatal(e)
+	}
 }

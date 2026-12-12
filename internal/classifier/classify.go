@@ -3,6 +3,7 @@
 package classifier
 
 import (
+	"context"
 	"net/http"
 	"path"
 	"regexp"
@@ -17,16 +18,25 @@ type Options struct {
 	Client                       *http.Client
 	CacheSize                    int
 	CacheTTL, MinInterval        time.Duration
+	Workflow                     string
+	WorkflowFiles                []string
+	Keywords, Extensions         map[string][]string
+	Flags                        map[string]any
+	DeleteXXX                    bool
+	// Lookup must be local and respect the input scope.
+	Lookup func(context.Context, string, model.Media, bool) (model.Media, bool, error)
 }
 
 // Engine is safe for concurrent use.
 type Engine struct {
-	rules []rule
-	tmdb  *tmdb
+	rules   []rule
+	tmdb    *tmdb
+	program *workflowProgram
+	lookup  func(context.Context, string, model.Media, bool) (model.Media, bool, error)
 }
 
 func New(opts Options) (*Engine, error) {
-	rules, err := readRules(opts.RulesFile)
+	program, err := compileWorkflows(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +44,7 @@ func New(opts Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{rules: rules, tmdb: db}, nil
+	return &Engine{rules: program.source.Rules, program: program, tmdb: db, lookup: opts.Lookup}, nil
 }
 
 // Subtypes that the coarse category from the full file tree can't distinguish.
@@ -162,7 +172,19 @@ func contentType(name string, ev evidence, video, series bool) string {
 	}
 }
 
+// Classify is the media-only compatibility API. Use Evaluate for workflows
+// that can add tags, request enrichment, delete an item, or report errors.
 func (e *Engine) Classify(t model.Torrent) model.Media {
+	if e.program != nil {
+		d, err := e.Evaluate(context.Background(), t)
+		if err == nil {
+			return d.Media
+		}
+	}
+	return e.classifyLocal(t)
+}
+
+func (e *Engine) classifyLocal(t model.Torrent) model.Media {
 	ev := inspect(t)
 	m, series, anime := parseName(t.Name)
 	if ev.kind == "video" && ev.main != "" && ev.main != t.Name {
@@ -202,6 +224,9 @@ func (e *Engine) Classify(t model.Torrent) model.Media {
 	name := clean(t.Name)
 	video := m.Resolution != "" || m.Codec != "" || m.VideoSource != "" || m.IMDBID != "" || m.TMDBID != 0 || anime || series
 	m.ContentType = contentType(name, ev, video, series)
+	if e.program != nil {
+		m.ContentType = e.program.customized(t, m)
+	}
 	if anime && (m.ContentType == "movie" || m.ContentType == "tv_show") {
 		m.Genres = []string{"Animation"}
 	}

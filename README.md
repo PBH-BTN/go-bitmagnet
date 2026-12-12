@@ -36,7 +36,7 @@ $env:MH_CRAWLER_ENABLED = 'false'
 .\bin\magnet-harvester.exe --config config.yml run
 ```
 
-以上示例使用 PowerShell 7。打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，用 `admin` 和刚设置的密码登录，导入一个 .torrent，等待批次发送后即可按名称或哈希搜索。只有成功获取并校验过元数据的种子才进入搜索结果。
+以上示例使用 PowerShell 7。打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，用 `admin` 和刚设置的密码登录，导入一个 .torrent，等待批次发送后即可按名称或哈希搜索。默认只收录校验成功的种子。完整模式可选[直接收录 JSON 和批量处理](docs/operations.md)。
 
 未设置任何凭据时仅允许回环监听，本机直接获得管理员权限。通过反向代理发布前也要设置凭据。长期部署可使用 bcrypt 密码哈希和独立的只读 API 令牌，见[登录与权限](docs/access.md)。
 
@@ -89,6 +89,8 @@ docker compose logs -f harvester
 
 ## 构建和验证
 
+[GitHub Actions](https://github.com/PBH-BTN/go-bitmagnet/actions/workflows/ci.yml) 在推送分支、v 系列标签、提交 PR 或手动触发时构建。运行详情页的 Artifacts 提供 Vue 静态文件、Linux / Windows / macOS 的 amd64 和 arm64 完整版，以及 Linux amd64 Docker 镜像。保留 14 天。解开镜像产物的外层 ZIP 后执行 `docker load -i go-bitmagnet-docker-amd64.tar.gz`，镜像名为 `go-bitmagnet:local`。
+
 使用 `go.mod` 指定的 Go 版本或更新版本。前端产物已随源码提供。修改前端后在 `internal/httpapi/web` 执行 `npm ci` 和 `npm run build`。
 
 ```powershell
@@ -118,4 +120,4 @@ docker run --rm --network none magnet-harvester:local config check
 
 - 公网实现主动查询与 DHT scrape，不充当公开入站 DHT 服务器。I2P 由 SAM Router 参与网络，应用在收到指定哈希后查找，未实现自主 I2P 全网采样。
 - 完整模式文件列表默认保存前 100 项，未保存分片哈希，无法由数据库恢复原始 .torrent。GraphQL 和 Torznab 的覆盖范围见[兼容性说明](docs/compat.md)。
-- 当前采用两种固定角色、YAML 分类规则和可撤销的隐藏或屏蔽操作。尚未实现上游完整工作流语言、物理删除和历史队列看板。未完成亿级压测，公网代理、真实 Tailscale Exit Node 和 I2P 互通须在相应网络环境中验证。
+- 当前采用两种固定角色、YAML 分类规则和可撤销的隐藏或屏蔽操作。任务队列在实例本地持久化。永久删除前请先备份。未完成亿级压测，公网代理、真实 Tailscale Exit Node 和 I2P 互通须在相应网络环境中验证。

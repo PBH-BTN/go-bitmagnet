@@ -35,13 +35,13 @@ function state(t:Torrent){
         <AButton size="small" type="text" @click="emit('select',[])">取消</AButton>
       </ASpace>
       <ASpace wrap :size="4" v-if="!mobile">
-        <AButton v-for="key in available" :key="key" :status="key==='block'?'danger':'normal'" type="text" size="small" @click="emit('manage',key,selected)">
+        <AButton v-for="key in available" :key="key" :status="key==='delete'||key==='block'?'danger':'normal'" type="text" size="small" @click="emit('manage',key,selected)">
           <template #icon><component :is="actions[key].icon"/></template>{{actions[key].name}}
         </AButton>
       </ASpace>
       <ADropdown v-else trigger="click" @select="key=>emit('manage',key as Action,selected)">
         <AButton size="small" type="primary">批量操作 <IconDown/></AButton>
-        <template #content><ADoption v-for="key in available" :key="key" :value="key">{{actions[key].name}}</ADoption></template>
+        <template #content><ADoption v-for="key in available" :key="key" :value="key" :class="{destructive:key==='delete'}">{{actions[key].name}}</ADoption></template>
       </ADropdown>
     </div>
     <div class="grid-row head-row">
@@ -64,6 +64,7 @@ function state(t:Torrent){
                 <button class="item" type="button" :disabled="!!state(t)" :title="t.name" @click="emit('detail',t.id)">{{t.name}}</button>
                 <div class="row-meta" v-if="!basic">
                   <ATag v-if="state(t)" size="small" :color="t.blocked?'red':'orange'">{{state(t)}}</ATag>
+                  <ATag v-if="t.unverified" size="small" color="orange">未校验</ATag>
                   <ATag v-if="t.private" size="small" color="orange">私有</ATag>
                   <ATag size="small">{{content(t).label}}</ATag>
                   <ATag v-for="tag in t.tags?.slice(0,2)" :key="tag" size="small" color="arcoblue">{{tag}}</ATag>

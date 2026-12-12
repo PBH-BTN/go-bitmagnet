@@ -31,10 +31,29 @@ type rule struct {
 	name, file  *regexp.Regexp
 }
 
-func readRules(filename string) ([]rule, error) {
-	if filename == "" {
-		return nil, nil
+// Empty lists mean "clear this value", whereas an omitted list preserves it.
+func (r rule) MarshalYAML() (any, error) {
+	type plain rule
+	var node yaml.Node
+	if err := node.Encode(plain(r)); err != nil {
+		return nil, err
 	}
+	fields := node.Content[:0]
+	for i := 0; i < len(node.Content); i += 2 {
+		key, val := node.Content[i], node.Content[i+1]
+		if key.Value == "languages" && r.Languages == nil || key.Value == "genres" && r.Genres == nil {
+			continue
+		}
+		if val.Kind == yaml.ScalarNode && (val.Value == "" || val.Tag == "!!int" && val.Value == "0") {
+			continue
+		}
+		fields = append(fields, key, val)
+	}
+	node.Content = fields
+	return &node, nil
+}
+
+func readSource(filename string) (*source, error) {
 	f, err := os.Open(filename)
 	if err != nil {
 		return nil, err
@@ -48,9 +67,11 @@ func readRules(filename string) ([]rule, error) {
 	if len(b) > limit {
 		return nil, errors.New("classifier rules exceed 1 MiB")
 	}
-	var cfg struct {
-		Rules []rule `yaml:"rules"`
-	}
+	return decodeSource(b)
+}
+
+func decodeSource(b []byte) (*source, error) {
+	var cfg source
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
 	if err := d.Decode(&cfg); err != nil {
@@ -59,15 +80,10 @@ func readRules(filename string) ([]rule, error) {
 	if d.Decode(new(any)) != io.EOF {
 		return nil, errors.New("expected one classifier rules document")
 	}
-	if cfg.Rules == nil || len(cfg.Rules) > 256 {
-		return nil, errors.New("classifier rules must be a list of up to 256 entries")
+	if cfg.Rules == nil && cfg.Workflows == nil && cfg.Flags == nil && cfg.Keywords == nil && cfg.Extensions == nil && cfg.FlagDefinitions == nil && cfg.Actions == nil {
+		return nil, errors.New("empty classifier source")
 	}
-	for i := range cfg.Rules {
-		if err := cfg.Rules[i].compile(); err != nil {
-			return nil, fmt.Errorf("classifier rule %d: %w", i+1, err)
-		}
-	}
-	return cfg.Rules, nil
+	return &cfg, nil
 }
 
 var (

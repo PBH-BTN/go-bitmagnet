@@ -29,12 +29,13 @@ type Bucket struct {
 	Count uint64 `json:"count"`
 }
 type Change struct {
-	Scope       string   `json:"scope"`
-	Action      string   `json:"action"`
-	IDs         []string `json:"ids"`
-	Category    string   `json:"category"`
-	ContentType string   `json:"content_type"`
-	Tags        []string `json:"tags"`
+	Reprocess   ReprocessOptions `json:"reprocess,omitempty"`
+	Scope       string           `json:"scope"`
+	Action      string           `json:"action"`
+	IDs         []string         `json:"ids"`
+	Category    string           `json:"category"`
+	ContentType string           `json:"content_type"`
+	Tags        []string         `json:"tags"`
 }
 
 var ErrInvalid = errors.New("管理操作参数无效")
@@ -80,7 +81,7 @@ func (ch *Change) Validate() error {
 		if ch.Category == "" && ch.ContentType == "" || ch.Category != "" && !ValidCategory(ch.Category) || ch.ContentType != "" && !ValidContentType(ch.ContentType) {
 			return ErrInvalid
 		}
-	case "reclassify", "hide", "block", "restore":
+	case "reclassify", "hide", "block", "restore", "delete":
 	default:
 		return ErrInvalid
 	}

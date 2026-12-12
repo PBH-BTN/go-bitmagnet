@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +89,7 @@ var categories = []torznabCategory{
 		{"2030", "Movies/SD", "movie", sdRes, "", nil},
 		{"2040", "Movies/HD", "movie", hdRes, "", nil},
 		{"2045", "Movies/UHD", "movie", uhdRes, "", nil},
+		{"2060", "Movies/3D", "movie", "", "", nil},
 	}},
 	{"3000", "Audio", "music,audiobook", "", "", []torznabCategory{
 		{"3030", "Audio/Audiobook", "audiobook", "", "", nil},
@@ -100,7 +102,9 @@ var categories = []torznabCategory{
 		{"5040", "TV/HD", "tv_show", hdRes, "", nil},
 		{"5045", "TV/UHD", "tv_show", uhdRes, "", nil},
 	}},
-	{"6000", "XXX", "xxx", "", "", nil},
+	{"6000", "XXX", "xxx", "", "", []torznabCategory{
+		{"6070", "XXX/Other", "xxx", "", "", nil},
+	}},
 	{"7000", "Books", "ebook,comic,audiobook", "", "", []torznabCategory{
 		{"7020", "Books/EBook", "ebook", "", "", nil},
 		{"7030", "Books/Comics", "comic", "", "", nil},
@@ -109,14 +113,25 @@ var categories = []torznabCategory{
 	{"100001", "Images", "", "", "image", nil},
 }
 
+// The same token boundaries are used by the ClickHouse category predicate.
+var video3DToken = regexp.MustCompile(`(?i)\b3d(?:sbs|ou)?\b`)
+
+func video3D(name string) string {
+	match := video3DToken.FindString(strings.ReplaceAll(name, "_", " "))
+	if match == "" {
+		return ""
+	}
+	return "V" + strings.ToUpper(match)
+}
+
 func torznabCaps(w http.ResponseWriter) {
 	_, _ = fmt.Fprint(w, xml.Header, `<caps><server title="MagnetHarvester"/><limits max="100" default="25"/><searching>
 <search available="yes" supportedParams="q,cat"/>
 <movie-search available="yes" supportedParams="q,cat,imdbid,tmdbid,year"/>
 <tv-search available="yes" supportedParams="q,cat,imdbid,tmdbid,season,ep"/>
-<music-search available="yes" supportedParams="q,cat"/>
-<audio-search available="yes" supportedParams="q,cat"/>
-<book-search available="yes" supportedParams="q,cat"/>
+<music-search available="yes" supportedParams="q,cat,artist,album"/>
+<audio-search available="yes" supportedParams="q,cat,artist,album"/>
+<book-search available="yes" supportedParams="q,cat,author,title"/>
 </searching><categories>`)
 	for _, c := range categories {
 		_, _ = fmt.Fprintf(w, `<category id="%s" name="%s">`, c.id, c.name)
@@ -129,12 +144,15 @@ func torznabCaps(w http.ResponseWriter) {
 }
 
 func torznabFilter(p *model.Search, ids []string) error {
-	if len(ids) == 0 {
+	if len(ids) == 0 || len(ids) == 1 && ids[0] == "" {
 		return nil
 	}
 	requested := map[string]bool{}
 	for _, list := range ids {
 		for code := range strings.SplitSeq(list, ",") {
+			if len(requested) > 128 {
+				return errors.New("too many categories")
+			}
 			code = strings.TrimSpace(code)
 			if _, err := strconv.ParseUint(code, 10, 32); err != nil {
 				return errors.New("invalid category")
@@ -143,7 +161,7 @@ func torznabFilter(p *model.Search, ids []string) error {
 		}
 	}
 	add := func(c torznabCategory) {
-		p.AnyOf = append(p.AnyOf, model.Filter{ContentType: c.types, Resolution: c.resolutions, Category: c.category})
+		p.AnyOf = append(p.AnyOf, model.Filter{ContentType: c.types, Resolution: c.resolutions, Category: c.category, Video3D: c.id == "2060"})
 	}
 	for _, c := range categories {
 		if requested[c.id] {
@@ -168,6 +186,14 @@ func torznabSearch(q url.Values, contentType string) (model.Search, error) {
 	for _, name := range []string{"scope", "q", "offset", "limit", "min_size", "max_size", "sort"} {
 		args.Set(name, q.Get(name))
 	}
+	if strings.TrimSpace(args.Get("q")) == "" {
+		switch contentType {
+		case "music":
+			args.Set("q", q.Get("artist")+" "+q.Get("album"))
+		case "ebook,comic,audiobook":
+			args.Set("q", q.Get("author")+" "+q.Get("title"))
+		}
+	}
 	if n, err := strconv.ParseUint(args.Get("limit"), 10, 32); err == nil && n > 100 {
 		args.Set("limit", "100")
 	}
@@ -177,6 +203,9 @@ func torznabSearch(q url.Values, contentType string) (model.Search, error) {
 	}
 	p.PublicOnly = true
 	p.ContentType = contentType
+	if p.Query == "" && q.Get("imdbid") == "" && q.Get("tmdbid") == "" && (q.Get("tvdbid") != "" || q.Get("tvmazeid") != "" || q.Get("rid") != "") {
+		return p, errors.New("unsupported external identifier")
+	}
 	if err = torznabFilter(&p, q["cat"]); err != nil {
 		return p, err
 	}
@@ -236,6 +265,9 @@ func torznabItem(t model.Torrent, uri string) feedItem {
 		row.Category = c.name
 		add("category", c.id)
 		for _, sub := range c.children {
+			if sub.id == "2060" && video3D(t.Name) == "" {
+				continue
+			}
 			if sub.types == contentType && (sub.resolutions == "" || slices.Contains(strings.Split(sub.resolutions, ","), t.Resolution)) {
 				row.Category = sub.name
 				add("category", sub.id)
@@ -280,12 +312,22 @@ func torznabItem(t model.Torrent, uri string) feedItem {
 
 func (a api) torznab(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	if len(r.URL.RawQuery) > 32<<10 {
+		xmlError(w, 201, "Invalid parameters")
+		return
+	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		xmlError(w, 201, "Invalid parameters")
 		return
 	}
 	var kind string
+	for _, key := range []string{"t", "scope", "q", "imdbid", "tmdbid", "year", "season", "ep", "episode", "limit", "offset"} {
+		if len(q[key]) > 1 {
+			xmlError(w, 201, "Invalid parameters")
+			return
+		}
+	}
 	switch q.Get("t") {
 	case "caps":
 		if a.backend.Stats().Mode == "basic" {

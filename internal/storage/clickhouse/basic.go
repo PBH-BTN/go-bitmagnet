@@ -47,22 +47,9 @@ func (c *Client) searchBasic(ctx context.Context, s model.Search) (model.Result,
 			p.add("v2=unhex(?)", q)
 		}
 	} else {
-		for i, part := range strings.Split(q, "\"") {
-			terms := strings.Fields(part)
-			if i%2 == 1 {
-				terms = []string{strings.TrimSpace(part)}
-			}
-			for _, term := range terms {
-				if term == "" {
-					continue
-				}
-				op := " LIKE "
-				if i%2 == 0 && strings.HasPrefix(term, "-") && len(term) > 1 {
-					op = " NOT LIKE "
-					term = term[1:]
-				}
-				escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term)
-				p.add("lowerUTF8(normalizeUTF8NFKC(name))"+op+"lowerUTF8(normalizeUTF8NFKC(?))", "%"+escaped+"%")
+		if q != "" {
+			if e := p.text(q, true, false); e != nil {
+				return out, e
 			}
 		}
 	}

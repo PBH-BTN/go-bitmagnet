@@ -21,6 +21,7 @@ import (
 )
 
 type Server struct {
+	Pprof              bool   `yaml:"pprof"`
 	Listen             string `yaml:"listen"`
 	Token              string `yaml:"token,omitempty"`
 	ReaderToken        string `yaml:"reader_token,omitempty"`
@@ -40,6 +41,9 @@ func (s Server) PasswordEnabled() bool {
 func (s Server) Enabled() bool { return s.Token != "" || s.ReaderToken != "" || s.PasswordEnabled() }
 
 func (s Server) validate() error {
+	if s.Pprof && s.Token == "" && s.Password == "" && s.PasswordHash == "" {
+		return errors.New("server.pprof requires administrator credentials")
+	}
 	if s.SessionMinutes < 1 || s.SessionMinutes > 43200 {
 		return errors.New("invalid server.session_minutes")
 	}
@@ -81,12 +85,20 @@ type Cache struct {
 	Persistent bool `yaml:"persistent"`
 }
 type Config struct {
-	Mode       string `yaml:"mode"`
-	Classifier struct {
-		RulesFile    string `yaml:"rules_file"`
-		TMDBKey      string `yaml:"tmdb_key,omitempty"`
-		Language     string `yaml:"language"`
-		AutoBackfill bool   `yaml:"auto_backfill"`
+	DisableJobs bool   `yaml:"-"`
+	Mode        string `yaml:"mode"`
+	Classifier  struct {
+		Workflow       string              `yaml:"workflow,omitempty"`
+		WorkflowFiles  []string            `yaml:"workflow_files,omitempty"`
+		Keywords       map[string][]string `yaml:"keywords,omitempty"`
+		Extensions     map[string][]string `yaml:"extensions,omitempty"`
+		Flags          map[string]any      `yaml:"flags,omitempty"`
+		DeleteXXX      bool                `yaml:"delete_xxx"`
+		LocalCacheSize int                 `yaml:"local_cache_size"`
+		RulesFile      string              `yaml:"rules_file"`
+		TMDBKey        string              `yaml:"tmdb_key,omitempty"`
+		Language       string              `yaml:"language"`
+		AutoBackfill   bool                `yaml:"auto_backfill"`
 	} `yaml:"classifier"`
 	Server  Server `yaml:"server"`
 	Metrics struct {
@@ -110,6 +122,7 @@ func Defaults() Config {
 		Network: network.Config{Routes: map[string]string{"dht": "direct", "metadata": "direct"}, Transports: map[string]network.TransportConfig{}},
 	}
 	c.Classifier.Language = "zh-CN"
+	c.Classifier.LocalCacheSize = 4096
 	c.Server.Username = "admin"
 	c.Server.ReaderUsername = "reader"
 	c.Server.SessionMinutes = 720
@@ -167,6 +180,13 @@ func applyEnv(v reflect.Value, prefix string) error {
 			}
 		}
 	case reflect.Map:
+		if strings.HasPrefix(prefix, "MH_CLASSIFIER_") {
+			if raw, ok := os.LookupEnv(prefix); ok {
+				if raw == "" || yaml.Unmarshal([]byte(raw), v.Addr().Interface()) != nil {
+					return fmt.Errorf("invalid value for %s", prefix)
+				}
+			}
+		}
 		for _, k := range v.MapKeys() {
 			t := reflect.New(v.Type().Elem()).Elem()
 			t.Set(v.MapIndex(k))
@@ -192,6 +212,9 @@ func applyEnv(v reflect.Value, prefix string) error {
 	return nil
 }
 func (c Config) Validate() error {
+	if c.Classifier.LocalCacheSize < 0 || c.Classifier.LocalCacheSize > 1000000 {
+		return errors.New("invalid classifier.local_cache_size")
+	}
 	if err := c.Server.validate(); err != nil {
 		return err
 	}

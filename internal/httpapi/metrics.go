@@ -21,6 +21,13 @@ func timestamp(t time.Time) int64 {
 }
 
 func (a api) probes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		status, code := "up", http.StatusOK
+		if !a.backend.Stats().DatabaseOK {
+			status, code = "down", http.StatusServiceUnavailable
+		}
+		respond(w, code, map[string]any{"status": status, "details": map[string]any{"clickhouse": map[string]any{"status": status, "timestamp": time.Now().UTC()}}})
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		if !a.backend.Stats().DatabaseOK {

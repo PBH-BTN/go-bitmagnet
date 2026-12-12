@@ -194,6 +194,9 @@ func gqlCatalogItem(t *model.Torrent, withFiles bool) gqlMap {
 		"torrent": torrent, "content": content, "languages": langs, "releaseGroup": gqlOptional(t.ReleaseGroup), "seeders": sd, "leechers": lc,
 		"publishedAt": created, "createdAt": created, "updatedAt": updated,
 		"videoResolution": gqlFacetValue("resolution", t.Resolution), "videoSource": gqlFacetValue("video_source", t.VideoSource), "videoCodec": gqlFacetValue("codec", t.Codec)}
+	if t.ContentType == "movie" || t.ContentType == "tv_show" {
+		row["video3d"] = gqlOptional(video3D(t.Name))
+	}
 	if t.Season > 0 || t.Episode > 0 {
 		label := fmt.Sprintf("S%02d", t.Season)
 		nums := []int{}

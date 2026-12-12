@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,6 +231,11 @@ func applyGQLFilters(p *model.Search, input gqlMap) error {
 		}
 		and := spec["logic"] == "and"
 		switch f.key {
+		case "content_type":
+			if slices.Contains(vals, "") {
+				p.ContentTypes = vals
+				continue
+			}
 		case "tag":
 			p.TagAll = and
 		case "source":
@@ -242,10 +248,6 @@ func applyGQLFilters(p *model.Search, input gqlMap) error {
 			}
 		}
 		for _, v := range vals {
-			if f.key == "content_type" && v == "" && len(vals) == 1 {
-				p.Unclassified = true
-				continue
-			}
 			if v == "" || strings.Contains(v, ",") {
 				return errors.New("invalid facet value")
 			}

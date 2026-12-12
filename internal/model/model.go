@@ -16,6 +16,7 @@ type File struct {
 
 type Torrent struct {
 	Media
+	Unverified   bool      `json:"unverified,omitempty"`
 	Hint         *Hint     `json:"hint,omitempty"`
 	Sources      []string  `json:"sources"`
 	HasFilesInfo bool      `json:"has_files_info"`
@@ -43,6 +44,7 @@ type Torrent struct {
 }
 type Filter struct {
 	ContentType, Resolution, Category string
+	Video3D                           bool
 }
 
 type Search struct {
@@ -63,6 +65,8 @@ type Search struct {
 	AfterID                                 string
 	EnrichBefore                            uint64
 	Unclassified                            bool
+	CreatedBefore                           time.Time
+	ContentTypes                            []string
 }
 type Result struct {
 	Total   uint64              `json:"total"`
@@ -71,6 +75,8 @@ type Result struct {
 	HasMore bool                `json:"has_more"`
 }
 type Import struct {
+	Index                     bool
+	HashV2                    string
 	Hint                      *Hint
 	Scope, Hash, Name, Source string
 	TotalSize                 uint64

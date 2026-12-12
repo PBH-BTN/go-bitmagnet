@@ -17,11 +17,11 @@ curl -G 'http://127.0.0.1:8080/torznab/api' \
 
 | `t` | 筛选与分类 |
 | --- | --- |
-| `search` | 通用查询，可用 `q` 和 `cat`。支持 PC 4000、游戏 4050、成人 6000、其他 8000 和图片 100001。 |
-| `movie` | 电影 2000。SD 2030、HD 2040、UHD 2045。可用 `imdbid`、`tmdbid`、`year`。 |
+| `search` | 通用查询，可用 `q` 和 `cat`。支持 PC 4000、游戏 4050、成人 6000 和 6070、其他 8000 及图片 100001。 |
+| `movie` | 电影 2000。SD 2030、HD 2040、UHD 2045、3D 2060。3D 根据名称中的独立标记 `3D`、`3DSBS` 和 `3DOU` 识别。可用 `imdbid`、`tmdbid`、`year`。 |
 | `tvsearch` | 剧集 5000。SD 5030、HD 5040、UHD 5045。可用 `imdbid`、`tmdbid`、`season`、`ep` 或 `episode`。 |
-| `music`、`audio` | 音乐。音频 3000。 |
-| `book` | 书籍 7000。电子书 7020、漫画 7030、有声书 3030。 |
+| `music`、`audio` | 音频 3000。未传 `q` 时用 `artist` 和 `album` 组成搜索词。 |
+| `book` | 书籍 7000。电子书 7020、漫画 7030、有声书 3030。未传 `q` 时用 `author` 和 `title` 组成搜索词。 |
 
 - 分类以逗号分隔或重复传递。多类取并集，再与查询类型和其他条件取交集。混合 `2030,5045` 只选择 SD 电影或 UHD 剧集。HD 包含 720、1080 和 1440，UHD 包含 2160 和 4320。单独请求不支持的分类会返回错误。
 - IMDb ID 可带 `tt` 前缀，保留前导零。TMDB ID、季、集须为正整数。季 0、日期型集数、TVDB 和 TVMaze 标识查询未实现。标识查询依赖已保存的元数据，搜索过程中不会联网补全。
@@ -75,10 +75,10 @@ query Catalog($input: TorrentContentSearchQueryInput!) {
 - `page` 从 1 起算，额外的 `offset` 会累加到分页偏移。仅支持一个 `orderBy`，字段可为 `published_at`、`updated_at`、`size`、`files_count`、`seeders`、`leechers`、`name`、`info_hash` 或 `relevance`。`relevance` 按最近发现排序，`info_hash` 按索引 ID 排序。
 - 支持分面 `contentType`、`torrentSource`、`torrentTag`、`torrentFileType`、`language`、`genre`、`releaseYear`、`videoResolution`、`videoSource` 和 `videoCodec`。同类值默认取并集，来源、标签和题材可用 `logic: and`。文件类型按主分类统计。视频枚举示例包括 `V1080p`、`WEBDL`、`x265`。
 - 字段选择决定查询开销。请求 `totalCount` 或 `aggregations` 时，完整模式增加一次合并聚合，每类最多 100 项。选择内嵌 `torrent.files` 时批量读取保留的目录，一次搜索最多返回 10000 个内嵌文件。`torrent.files(input: ...)` 也可按哈希单独分页，`totalCount` 只统计保留的文件。`torrent.listSources` 与 `torrent.suggestTags` 使用分面高频值，标签前缀与排除项在该范围内生效。同次请求中完全相同的数据库查询会复用结果，缓存不会跨用户或请求共享。
-- `cached` 和 `aggregationBudget` 为兼容输入保留。单次请求限制为 32 KiB、4 个检索操作、1 个写操作，展开片段后至多 512 个选择项和 24 层。检查 HTTP 200 响应中的 `errors`。
+- `cached` 和 `aggregationBudget` 为兼容输入保留。单次请求限制为 32 KiB、4 个检索操作、1 个写操作，展开片段后至多 512 个选择项和 24 层。大量重复选择目录和统计桶字段也会触发查询开销限制。检查 HTTP 200 响应中的 `errors`。
 - `basic` 模式仅提供名称、哈希、大小、范围和由此生成的链接。可按名称和大小排序，其他排序使用哈希顺序。媒体字段为空，标签、目录和管理操作不可用。
 
-### 标签与重新分类
+### 标签、重新分类与删除
 
 ```graphql
 mutation Label($infoHashes: [Hash20!]!, $tagNames: [String!]!) {
@@ -86,15 +86,43 @@ mutation Label($infoHashes: [Hash20!]!, $tagNames: [String!]!) {
 }
 ```
 
-`putTags` 追加标签，`setTags` 替换全部标签（空数组清空），`deleteTags` 仅删除指定标签。所有操作都要求明确的目标哈希，缺失或有歧义时整批拒绝。`reprocess(input: ...)` 使用本地规则重新分类，不支持指定上游分类工作流，重匹配和外部接口选项不改变本地行为。写操作成功时返回 `null`。不提供上游物理删除、任务队列及历史指标接口。上游未在本项目存储的评分、片长等字段返回空值。
+`putTags` 追加标签，`setTags` 替换全部标签（空数组清空），`deleteTags` 仅删除指定标签。`torrent.reprocess(input: ...)` 对 `infoHashes` 指定的记录重新分类，支持 `classifierWorkflow`、`classifierRematch`、`apisDisabled` 和 `localSearchDisabled`。所有种子写操作都需要管理员权限和明确的目标哈希，缺失或有歧义时整批拒绝。成功时返回 `null`。评分、片长等未存储字段返回空值。
+
+**`torrent.delete(infoHashes: ...)` 会物理删除指定范围内的可见种子及其相关数据。** 未传 `scope` 时操作公网范围。删除后可能再次采集，如需持续排除请使用屏蔽功能。
+
+### 任务队列与指标
+
+完整模式的管理员可以查询和维护本机 `process_torrent_batch` 队列。`basic` 模式不开放队列、重新分类、物理删除或历史统计。下例只查询任务。
+
+```graphql
+query Queue {
+  queue {
+    jobs(input: {
+      limit: 20
+      orderBy: [{field: ran_at, descending: true}, {field: created_at, descending: true}]
+      facets: {status: {filter: [pending, retry]}}
+    }) {
+      totalCount
+      items { id queue status retries maxRetries runAfter ranAt processed running }
+      aggregations { status { value count } }
+    }
+  }
+}
+```
+
+- `queue.jobs` 默认每页 10 个，最多 100 个。`queues`、`statuses` 分别与 `facets.queue.filter`、`facets.status.filter` 取交集。支持按 `created_at`、`ran_at`、`priority` 依次排序。状态包括 `pending`、`retry`、`failed` 和 `processed`。
+- `queue.enqueueReprocessTorrentsBatch(input: ...)` 接受重新分类参数及 `scope`、`contentTypes`、`orphans`、`batchSize`、`chunkSize`、`purge`。`contentTypes` 中的 JSON `null` 表示未分类。每批 1 至 500 条，默认 100。每轮 1 至 1000000 条，默认 10000。`purge: true` 会在入队前清理其他未运行任务及历史记录。
+- `queue.purgeJobs(input: ...)` 按 `queues` 和 `statuses` 清理任务，跳过正在运行的任务。**显式传入空对象 `{}` 会清空所有可清理的任务**，包括历史记录。空列表和缺失的筛选变量会被拒绝。
+- `queue.metrics` 仅管理员可用，返回队列各状态的创建时间桶、运行时间桶、任务数和 ISO 8601 格式的累计延迟。`torrent.metrics` 允许只读账号访问，按范围及 `sources` 汇总可见种子的最近观测时间。每个种子与来源组合只计一次，首次和末次观测相隔超过一小时记为 `updated: true`。
+- 指标输入中 `bucketDuration` 可选 `minute`、`hour` 或 `day`，`startTime` 与 `endTime` 使用 RFC 3339，统一按 UTC 聚合。未指定时间时默认查询最近 24 小时，每个请求至多跨越 5000 个时间间隔。
 
 ### 复现上游查询测试
 
-常规测试不依赖上游仓库。额外兼容测试会从本地 checkout 直接读入原始查询与片段，以内存后端验证 9 个操作。无需连接线上服务或 ClickHouse。
+常规测试不依赖上游仓库。额外兼容测试从本地 checkout 读取上游全部 15 个 GraphQL 操作与所需片段，使用内存目录和临时 bbolt 队列。无需连接线上服务或 ClickHouse。
 
 ```powershell
 $env:MH_BITMAGNET_GRAPHQL = (Resolve-Path ..\bitmagnet\graphql).Path
 go test -count=1 ./internal/httpapi -run 'TestGraphQL|TestTorznab|TestXML'
 ```
 
-另可将 `MH_TEST_CH_ADDRESS` 和 `MH_TEST_CH_PASSWORD` 指向一次性 ClickHouse 实例，单独运行 `go test -count=1 ./internal/httpapi -run TestGraphQLTorznabClickHouse`。测试使用原生协议，以默认用户创建和移除专用临时数据库，覆盖 full 和 basic 两种模式、管理员标签写入、只读账号权限、分面筛选及屏蔽后不可见性。
+另可将 `MH_TEST_CH_ADDRESS` 和 `MH_TEST_CH_PASSWORD` 指向一次性 ClickHouse 实例，单独运行 `go test -count=1 ./internal/httpapi -run TestGraphQLTorznabClickHouse`。测试使用原生协议，以默认用户创建和移除专用临时数据库，覆盖 full 和 basic 两种模式、管理员标签写入、只读账号权限、分面筛选、队列执行、历史指标、屏蔽和跨网络隔离删除。

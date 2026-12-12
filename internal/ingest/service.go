@@ -18,6 +18,7 @@ import (
 	"magnetharvester/internal/classifier"
 	"magnetharvester/internal/config"
 	"magnetharvester/internal/crawler"
+	"magnetharvester/internal/jobs"
 	"magnetharvester/internal/metainfo"
 	"magnetharvester/internal/model"
 	"magnetharvester/internal/writer"
@@ -30,6 +31,8 @@ type Catalog interface {
 	Ping(context.Context) error
 }
 type Service struct {
+	jobs    *jobs.Store
+	local   *localContent
 	edits   sync.Mutex
 	engine  *classifier.Engine
 	blocked atomic.Pointer[map[string]bool]
@@ -46,9 +49,13 @@ type Service struct {
 
 func Open(c config.Config, db Catalog) (*Service, error) {
 	var engine *classifier.Engine
+	var local *localContent
 	if c.Mode != "basic" {
 		var err error
-		engine, err = classifier.New(classifier.Options{RulesFile: c.Classifier.RulesFile})
+		local = newLocalContent(c.Classifier.LocalCacheSize)
+		opts := ClassifierOptions(c)
+		opts.Lookup = local.lookup
+		engine, err = classifier.New(opts)
 		if err != nil {
 			return nil, err
 		}
@@ -68,15 +75,25 @@ func Open(c config.Config, db Catalog) (*Service, error) {
 	}
 	srv := &Service{Catalog: db, cfg: c, idx: idx, started: time.Now(), seeds: make(chan string, min(c.Cache.Pending, 4096)), magnets: make(chan string, min(c.Cache.Pending, 512))}
 	srv.engine = engine
-	q, err := writer.Open(wc, db, c.Cache.Pending, c.Cache.Activity, func(t model.Torrent) { idx.publish(t, true) }, func(t model.Torrent) { idx.publish(t, false) })
+	srv.local = local
+	q, err := writer.Open(wc, db, c.Cache.Pending, c.Cache.Activity, func(t model.Torrent) { idx.publish(t, true); local.remember(t) }, func(t model.Torrent) { idx.publish(t, false) })
 	if err != nil {
 		return nil, err
 	}
 	srv.q = q
+	if c.Mode == "full" {
+		srv.jobs, err = jobs.Open(state)
+		if err != nil {
+			_ = q.Close(context.Background())
+			return nil, err
+		}
+	}
 	return srv, nil
 }
-func (s *Service) Close(ctx context.Context) error { return errors.Join(s.q.Close(ctx), s.idx.save()) }
-func (s *Service) I2PMagnets() <-chan string       { return s.magnets }
+func (s *Service) Close(ctx context.Context) error {
+	return errors.Join(s.jobs.Close(), s.q.Close(ctx), s.idx.save())
+}
+func (s *Service) I2PMagnets() <-chan string { return s.magnets }
 func (s *Service) Monitor(ctx context.Context) {
 	updated := time.Now()
 	for ctx.Err() == nil {
@@ -105,7 +122,7 @@ func (s *Service) Stats() model.Stats {
 	s.idx.mu.Unlock()
 	s.q.Stats(&v)
 	v.Mode = s.cfg.Mode
-	v.ProcessorEnabled = s.cfg.Mode == "full" && (s.cfg.Classifier.AutoBackfill || s.cfg.Classifier.TMDBKey != "")
+	v.ProcessorEnabled = s.jobs != nil && !s.cfg.DisableJobs
 	return v
 }
 func (s *Service) store(ctx context.Context, t model.Torrent) error {
@@ -120,7 +137,13 @@ func (s *Service) store(ctx context.Context, t model.Torrent) error {
 		}
 		t = t.Basic().Torrent()
 	} else {
-		t.Media = s.engine.Classify(t)
+		discard, err := s.evaluate(ctx, &t, model.ReprocessOptions{})
+		if err != nil {
+			return err
+		}
+		if discard {
+			return model.ErrBlocked
+		}
 		now := time.Now().UTC()
 		t.FirstSeen = now
 		t.LastSeen = now
@@ -308,6 +331,14 @@ func (s *Service) ImportBatch(ctx context.Context, items []model.Import) error {
 		}
 		if len(m.Name) > 4096 {
 			return errors.New("import name too long")
+		}
+		if m.Index {
+			row, err := s.indexImport(ctx, m, hash)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, row)
+			continue
 		}
 		if s.cfg.Mode == "basic" {
 			if m.Private || (m.Scope == "public" && !s.cfg.Crawler.Enabled) || (m.Scope == "i2p" && !s.cfg.I2P.Enabled) {

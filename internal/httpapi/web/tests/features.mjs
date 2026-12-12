@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert'
+import { operations } from './jobs.mjs'
 
 // The Go fixture covers live HTTP/token/import. Supply richer API responses only
 // in this browser context to exercise management, password sessions and basic mode.
@@ -31,7 +32,7 @@ export async function features(page,base,capture) {
       return json({authenticated:!!role,role,mode,token_enabled:true,password_enabled:true})
     }
     if(url.pathname==='/api/status'){
-      return json({database_ok:true,mode,started_at:template.first_seen,written:0,retries:0,known:0,cache_hits:0,failed:0,buffered:0,
+      return json({database_ok:true,mode,processor_enabled:true,started_at:template.first_seen,written:0,retries:0,known:0,cache_hits:0,failed:0,buffered:0,
         pending:0,wal_bytes:0,discovered:1,imported:1,batches:0,crawler_enabled:false,i2p_enabled:false,routes:{}})
     }
     if(url.pathname==='/api/search'){
@@ -105,10 +106,13 @@ export async function features(page,base,capture) {
   assert.equal(await page.locator('.breakdown section').count(),4)
   await page.locator('.stat-row').getByText('1080p').click()
   await page.waitForURL(/resolution=1080p/)
+  await operations(page,base,capture,changes,rows.map(t=>t.id))
   await button('退出登录').click()
   await login('reader')
   assert.ok(loggedOut)
   assert.equal(await button('导入种子').count(),0)
+  assert.equal(await button('任务队列').count(),0)
+  assert.equal(await button('历史统计').count(),1)
   assert.equal(await page.locator('.head-row .arco-checkbox').count(),0)
   await button('退出登录').click()
   mode='basic'
@@ -116,6 +120,8 @@ export async function features(page,base,capture) {
   await page.getByText('基本模式',{exact:true}).waitFor()
   assert.equal(params.get('sort'),'name')
   assert.equal(await button('高级检索').count(),0)
+  assert.equal(await button('任务队列').count(),0)
+  assert.equal(await button('历史统计').count(),0)
   assert.equal(await page.locator('.facets').count(),0)
   assert.equal(await page.locator('.head-row .arco-checkbox').count(),0)
   await capture('basic')

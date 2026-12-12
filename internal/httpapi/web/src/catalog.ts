@@ -37,6 +37,7 @@ export interface Torrent {
   files: {path: string; size: number}[] | null
   scope: Scope
   private: boolean
+  unverified?: boolean
   first_seen: string
   last_seen: string
   source: string
@@ -72,6 +73,7 @@ export interface Session {
 }
 export interface Status {
   mode?: 'basic' | 'full'
+  processor_enabled?: boolean
   started_at: string; database_ok: boolean; crawler_enabled: boolean; i2p_enabled: boolean
   discovered: number; cache_hits: number; known: number; pending: number
   failed: number; imported: number; written: number; batches: number; retries: number

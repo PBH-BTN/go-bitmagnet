@@ -122,7 +122,11 @@ func (e *Engine) Enrich(ctx context.Context, m model.Media) (model.Media, error)
 	if m.IMDBID != "" && hit.IMDBID != "" && m.IMDBID != hit.IMDBID {
 		return m, nil
 	}
-	m.TMDBID = hit.TMDBID
+	return mergeContent(m, hit), nil
+}
+
+func mergeContent(m, hit model.Media) model.Media {
+	m.TMDBID = cmp.Or(hit.TMDBID, m.TMDBID)
 	m.IMDBID = cmp.Or(hit.IMDBID, m.IMDBID)
 	m.Year = cmp.Or(m.Year, hit.Year)
 	m.Title = cmp.Or(hit.Title, m.Title)
@@ -137,7 +141,7 @@ func (e *Engine) Enrich(ctx context.Context, m model.Media) (model.Media, error)
 			m.Genres = append(m.Genres, g)
 		}
 	}
-	return m, nil
+	return m
 }
 
 func (d *tmdb) lookup(ctx context.Context, q query) (model.Media, error) {

@@ -23,6 +23,24 @@ import (
 type Sink interface {
 	Insert(context.Context, string, []model.Torrent) error
 }
+
+// Internal classification state must survive an outbox restart without
+// exposing the scheduler timestamp in public search responses.
+type pendingRow struct {
+	model.Torrent
+	Enriched uint64 `json:"_enriched,omitempty"`
+}
+
+func decodeRow(data []byte, t *model.Torrent) error {
+	var row pendingRow
+	if err := json.Unmarshal(data, &row); err != nil {
+		return err
+	}
+	*t = row.Torrent
+	t.EnrichedAt = row.Enriched
+	return nil
+}
+
 type Threshold struct {
 	BatchSize int `yaml:"batch_size"`
 	FlushMS   int `yaml:"flush_interval_ms"`
@@ -58,10 +76,11 @@ func (c Config) Validate() error {
 	return nil
 }
 
-var kinds = []string{"meta", "seen", "health", "hint"}
+var kinds = []string{"meta", "seen", "health", "hint", "import"}
 var statsKey = []byte("counters")
 
 type Queue struct {
+	barrier                   sync.RWMutex
 	cfg                       Config
 	db                        *bolt.DB
 	sink                      Sink
@@ -114,7 +133,7 @@ func Open(c Config, s Sink, maxKeys, activityKeys int, onCommit func(model.Torre
 					return errors.New("bad pending metadata")
 				}
 				var t model.Torrent
-				if e := json.Unmarshal(v[16:], &t); e != nil {
+				if e := decodeRow(v[16:], &t); e != nil {
 					return e
 				}
 				for _, f := range recoverMeta {
@@ -211,12 +230,12 @@ func (q *Queue) put(tx *bolt.Tx, kind string, t model.Torrent) error {
 		}
 		at = num(prev)
 		var older model.Torrent
-		if err = json.Unmarshal(prev[16:], &older); err != nil {
+		if err = decodeRow(prev[16:], &older); err != nil {
 			return err
 		}
 		t = coalesce(kind, older, t)
 	}
-	var payload any = t
+	var payload any = pendingRow{Torrent: t, Enriched: t.EnrichedAt}
 	if q.cfg.Basic {
 		if kind != "meta" || t.Private {
 			return errors.New("invalid basic stream")
@@ -253,6 +272,8 @@ func (q *Queue) notify(k string) {
 // AddHints commits a complete import group or none of it. Serial HTTP
 // readers should not pay one durable sync per line.
 func (q *Queue) AddHints(ctx context.Context, rows []model.Torrent) error {
+	q.barrier.RLock()
+	defer q.barrier.RUnlock()
 	if len(rows) == 0 {
 		return nil
 	}
@@ -264,6 +285,18 @@ func (q *Queue) AddHints(ctx context.Context, rows []model.Torrent) error {
 			if e := ctx.Err(); e != nil {
 				return e
 			}
+			if row.Unverified {
+				if err := q.put(tx, "import", row); err != nil {
+					return err
+				}
+				if err := q.put(tx, "seen", model.Torrent{Scope: row.Scope, ID: row.ID, Source: row.Source, FirstSeen: row.FirstSeen, LastSeen: row.LastSeen}); err != nil {
+					return err
+				}
+				row.ID = row.V1
+				if row.ID == "" {
+					row.ID = row.V2
+				}
+			}
 			if e := q.put(tx, "hint", row); e != nil {
 				return e
 			}
@@ -272,10 +305,19 @@ func (q *Queue) AddHints(ctx context.Context, rows []model.Torrent) error {
 	})
 	if err == nil {
 		q.notify("hint")
+		for _, row := range rows {
+			if row.Unverified {
+				q.notify("import")
+				q.notify("seen")
+				break
+			}
+		}
 	}
 	return err
 }
 func (q *Queue) Add(ctx context.Context, kind string, t model.Torrent) error {
+	q.barrier.RLock()
+	defer q.barrier.RUnlock()
 	if _, ok := q.signals[kind]; !ok {
 		return errors.New("invalid write stream")
 	}
@@ -341,6 +383,8 @@ func (q *Queue) send(ctx context.Context, k string) (bool, error) {
 		return false, ctx.Err()
 	}
 	defer func() { <-q.slots }()
+	q.barrier.RLock()
+	defer q.barrier.RUnlock()
 	cfg, _ := q.threshold(k)
 	var snapshot []entry
 	err := q.db.View(func(tx *bolt.Tx) error {
@@ -355,7 +399,7 @@ func (q *Queue) send(ctx context.Context, k string) (bool, error) {
 			}
 			used += len(v)
 			e := entry{pos: bytes.Clone(p), rev: bytes.Clone(v[8:16])}
-			if err := json.Unmarshal(v[16:], &e.t); err != nil {
+			if err := decodeRow(v[16:], &e.t); err != nil {
 				return err
 			}
 			snapshot = append(snapshot, e)
@@ -409,7 +453,7 @@ func (q *Queue) send(ctx context.Context, k string) (bool, error) {
 		}
 	}
 	q.batches.Add(1)
-	if k == "meta" {
+	if k == "meta" || k == "import" {
 		q.written.Add(uint64(len(rows)))
 	}
 	q.lastWrite.Store(time.Now().UnixMilli())
