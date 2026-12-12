@@ -3,7 +3,7 @@ package httpapi
 
 import (
 	"context"
-	"crypto/subtle"
+
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -25,30 +25,43 @@ type Backend interface {
 	Stats() model.Stats
 }
 
+type manager interface {
+	Manage(context.Context, model.Change) (int, error)
+}
+
 //go:embed web/dist
 var site embed.FS
 
 type api struct {
 	backend Backend
-	token   string
+	access  *access
 }
 
 // NewMetrics serves only the process probes and Prometheus metrics.
 func NewMetrics(backend Backend, token string) http.Handler {
-	a := api{backend, token}
+	return NewMetricsWithAuth(backend, AuthConfig{Token: token})
+}
+func NewMetricsWithAuth(backend Backend, cfg AuthConfig) http.Handler {
+	a := api{backend, newAccess(cfg)}
 	mux := http.NewServeMux()
 	a.probes(mux)
 	return mux
 }
 
 func New(backend Backend, token string) http.Handler {
-	a := api{backend, token}
+	return NewWithAuth(backend, AuthConfig{Token: token})
+}
+func NewWithAuth(backend Backend, cfg AuthConfig) http.Handler {
+	a := api{backend, newAccess(cfg)}
 	mux := http.NewServeMux()
 	a.probes(mux)
 	mux.HandleFunc("GET /api/status", a.auth(func(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, backend.Stats())
 	}))
 	mux.HandleFunc("GET /api/search", a.auth(a.search))
+	mux.HandleFunc("/api/session", a.sessionHandler)
+	mux.HandleFunc("GET /api/export", a.auth(a.export))
+	mux.HandleFunc("POST /api/manage", a.auth(a.manage))
 	mux.HandleFunc("GET /api/torrents/{hash}", a.auth(a.detail))
 	mux.HandleFunc("POST /api/import", a.auth(a.upload))
 	mux.HandleFunc("POST /import", a.auth(a.upload))
@@ -75,31 +88,6 @@ func New(backend Backend, token string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		safe.ServeHTTP(w, r)
 	})
-}
-
-func (a api) auth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if a.token != "" {
-			credential := r.Header.Get("X-API-Key")
-			if bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-				credential = bearer
-			}
-			torznab := strings.HasPrefix(r.URL.Path, "/torznab")
-			if torznab && credential == "" {
-				credential = r.URL.Query().Get("apikey")
-			}
-			if subtle.ConstantTimeCompare([]byte(a.token), []byte(credential)) != 1 {
-				if torznab {
-					xmlError(w, 100, "Incorrect API key")
-					return
-				}
-				w.Header().Set("WWW-Authenticate", `Bearer realm="MagnetHarvester"`)
-				problem(w, 401, "请提供正确的 API 令牌")
-				return
-			}
-		}
-		next(w, r)
-	}
 }
 
 func respond(w http.ResponseWriter, code int, value any) {
@@ -140,17 +128,14 @@ func searchArgs(q url.Values) (model.Search, error) {
 	if len(p.Query) > 1024 {
 		return p, errors.New("搜索词不能超过 1024 字节")
 	}
-	p.Category = q.Get("category")
-	switch p.Category {
-	case "", "video", "audio", "book", "software", "image", "other":
-	default:
-		return p, errors.New("未知分类")
+	if err = advancedArgs(q, &p); err != nil {
+		return p, err
 	}
 	p.Sort = q.Get("sort")
 	switch p.Sort {
 	case "":
 		p.Sort = "latest"
-	case "latest", "name", "size_desc", "size_asc":
+	case "latest", "name", "size_desc", "size_asc", "seeders", "leechers", "files_desc", "oldest":
 	default:
 		return p, errors.New("不支持的排序方式")
 	}
@@ -194,6 +179,14 @@ func (a api) search(w http.ResponseWriter, r *http.Request) {
 	if res.Items == nil {
 		res.Items = []model.Torrent{}
 	}
+	if a.backend.Stats().Mode == "basic" {
+		items := make([]model.Basic, len(res.Items))
+		for i, t := range res.Items {
+			items[i] = t.Basic()
+		}
+		respond(w, 200, map[string]any{"items": items, "has_more": res.HasMore, "total": res.Total})
+		return
+	}
 	respond(w, 200, res)
 }
 
@@ -217,6 +210,10 @@ func (a api) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		problem(w, 503, "详情查询暂不可用，请稍后重试")
+		return
+	}
+	if a.backend.Stats().Mode == "basic" {
+		respond(w, 200, t.Basic())
 		return
 	}
 	respond(w, 200, t)

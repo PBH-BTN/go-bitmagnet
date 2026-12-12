@@ -1,87 +1,64 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { CheckCircle2, CloudUpload, FileText, TriangleAlert } from 'lucide-vue-next'
-import Modal from './Modal.vue'
-import { scopes, formatBytes, message, type Receipt, type RequestAPI, type Scope } from './catalog'
+import { Alert as AAlert, Button as AButton, ButtonGroup as AButtonGroup, Modal as AModal, Option as AOption, Select as ASelect, Textarea as ATextarea, Upload as AUpload } from '@arco-design/web-vue'
+import { computed, ref } from 'vue'
+import type { FileItem } from '@arco-design/web-vue'
+import { scopes, message, type Receipt, type RequestAPI, type Scope, type Status } from './catalog'
 
-const props = defineProps<{ api: RequestAPI; initial: Scope }>()
-const emit = defineEmits<{ close: []; imported: [scope: Scope] }>()
-const scope = ref(props.initial)
-const raw = ref('')
-const busy = ref(false)
-const receipt = ref<Receipt>()
-const file = ref<File>()
-const drop = ref(false)
-const mode = ref('file')
-const picker = ref<HTMLInputElement>()
+const props=defineProps<{api:RequestAPI;initial:Scope;basic:boolean;status?:Status}>()
+const emit=defineEmits<{close:[];imported:[scope:Scope]}>()
+const scope=ref(props.initial)
+const raw=ref('')
+const busy=ref(false)
+const receipt=ref<Receipt>()
+const files=ref<FileItem[]>([])
+const mode=ref('file')
+const data=computed(()=>mode.value==='file'?files.value[0]?.file:raw.value.trim())
+const torrent=computed(()=>data.value instanceof File && /\.torrent$/i.test(data.value.name))
+const unavailable=computed(()=>props.basic&&!torrent.value&&props.status && !(scope.value==='i2p'?props.status.i2p_enabled:props.status.crawler_enabled))
 
-function select(f?: File) {
-  drop.value = false
-  receipt.value = undefined
-  file.value = f
-  if (picker.value) picker.value.value = ''
-}
-async function send() {
-  if (busy.value) return
-  const data = mode.value==='file' ? file.value : raw.value.trim()
-  if (!data) return
-  const torrent = typeof data!=='string' && /\.torrent$/i.test(data.name)
-  const type = torrent ? 'application/x-bittorrent' : 'application/x-ndjson'
-  busy.value = true
-  receipt.value = undefined
-  try {
-    const result = await props.api<Receipt>('/api/import?scope='+scope.value,{method:'POST',headers:{'Content-Type':type},body:data})
-    receipt.value = result
-    if (result.accepted) emit('imported',scope.value)
-    if (result.accepted && !result.rejected && !result.error) {
-      raw.value = ''
-      file.value = undefined
+async function send(){
+  if(busy.value||!data.value||unavailable.value)return
+  const type=torrent.value?'application/x-bittorrent':'application/x-ndjson'
+  busy.value=true
+  receipt.value=undefined
+  try{
+    const result=await props.api<Receipt>('/api/import?scope='+scope.value,{method:'POST',headers:{'Content-Type':type},body:data.value})
+    receipt.value=result
+    if(result.accepted)emit('imported',scope.value)
+    if(result.accepted&&!result.rejected&&!result.error){
+      raw.value=''
+      files.value=[]
     }
-  } catch (e) {
-    receipt.value = {error: message(e)}
-  } finally {
-    busy.value = false
-  }
+  }catch(e){receipt.value={error:message(e)}}
+  finally{busy.value=false}
 }
 </script>
-
 <template>
-  <Modal title="导入种子" :busy="busy" @close="emit('close')">
-    <form @submit.prevent="send">
-      <fieldset :disabled="busy">
-        <div class="between upload-tools">
-          <div class="switch">
-            <button type="button" :class="{active:mode==='file'}" @click="mode='file'; receipt=undefined">上传文件</button>
-            <button type="button" :class="{active:mode==='text'}" @click="mode='text'; receipt=undefined">粘贴链接</button>
-          </div>
-          <select v-model="scope" aria-label="导入网络" @change="receipt=undefined">
-            <option v-for="(name,value) in scopes" :key="value" :value="value">{{ name }}</option>
-          </select>
-        </div>
-        <template v-if="mode==='file'">
-          <input ref="picker" hidden type="file" accept=".torrent,.jsonl,.ndjson,.json,.txt" @change="select(picker?.files?.[0])" />
-          <button type="button" class="upload-area" :class="{dragging:drop}" @click="picker?.click()"
-            @dragover.prevent="drop=true" @dragleave="drop=false" @drop.prevent="select($event.dataTransfer?.files[0])">
-            <template v-if="file"><FileText /><strong>{{ file.name }}</strong>{{ formatBytes(file.size) }} · 点击更换文件</template>
-            <template v-else><CloudUpload /><strong>拖放文件到这里，或点击选择</strong>.torrent 文件或逐行 JSON、磁力链接列表</template>
-          </button>
-        </template>
-        <textarea v-else v-model="raw" aria-label="磁力链接" placeholder="粘贴磁力链接或 bitmagnet JSON，每行一条" @input="receipt=undefined"></textarea>
-        <p class="muted">仅导入元数据。链接和 JSON 需要抓取并校验后才会出现在索引中。</p>
-        <div v-if="receipt" class="feedback" :class="{warning:receipt.error || receipt.rejected}" role="status">
-          <component :is="receipt.error || receipt.rejected ? TriangleAlert : CheckCircle2" />
-          <div>
-            <strong v-if="receipt.accepted!=null">已接收 {{ receipt.accepted }} 项，拒绝 {{ receipt.rejected || 0 }} 项</strong>
-            <p v-if="receipt.error">{{ receipt.error }} <span v-if="receipt.resume_line">（第 {{ receipt.resume_line }} 行）</span></p>
-            <p v-for="err in receipt.errors" :key="err.line">第 {{ err.line }} 行 · {{ err.error }}</p>
-            <p v-if="receipt.accepted">完成校验和批量写入后，可刷新索引查看。</p>
-          </div>
-        </div>
-        <div class="actions">
-          <button type="button" class="outline" @click="emit('close')">{{receipt?.accepted ? '完成' : '取消'}}</button>
-          <button class="primary" :disabled="mode==='file' ? !file : !raw.trim()">{{busy?'正在提交…':'开始导入'}}</button>
-        </div>
-      </fieldset>
-    </form>
-  </Modal>
+  <AModal visible title="导入种子" title-align="start" width="min(94vw,590px)" :mask-closable="!busy" :closable="!busy"
+    :esc-to-close="!busy" :cancel-button-props="{disabled:busy}" :cancel-text="receipt?.accepted?'完成':'取消'" :ok-button-props="{disabled:!data||unavailable}"
+    :ok-loading="busy" ok-text="开始导入" @cancel="emit('close')" @ok="send">
+    <div class="upload">
+      <div class="between">
+        <AButtonGroup>
+          <AButton :disabled="busy" :type="mode==='file'?'primary':'secondary'" @click="mode='file';receipt=undefined">上传文件</AButton>
+          <AButton :disabled="busy" :type="mode==='text'?'primary':'secondary'" @click="mode='text';receipt=undefined">粘贴链接</AButton>
+        </AButtonGroup>
+        <ASelect v-model="scope" :disabled="busy" aria-label="导入网络" class="scope" @change="receipt=undefined">
+          <AOption v-for="(name,key) in scopes" :key="key" :value="key">{{name}}</AOption>
+        </ASelect>
+      </div>
+      <AUpload v-if="mode==='file'" v-model:file-list="files" :disabled="busy" :auto-upload="false" :limit="1" draggable
+        accept=".torrent,.jsonl,.ndjson,.json,.txt" tip="支持 .torrent 文件或逐行 JSON、磁力链接列表" @change="receipt=undefined"/>
+      <ATextarea v-else v-model="raw" :disabled="busy" :textarea-attrs="{'aria-label':'磁力链接'}" placeholder="粘贴磁力链接或 bitmagnet JSON，每行一条"
+        :auto-size="{minRows:6,maxRows:9}" @input="receipt=undefined"/>
+      <p class="muted">{{basic?'基本模式不接受私有种子。磁力链接与 JSON 仅保存在内存中等待校验，重启后可能丢失。':'仅导入元数据。磁力链接和 JSON 需抓取并校验后才会出现在索引中。'}}</p>
+      <AAlert v-if="unavailable && !receipt" type="warning">目标网络未开启采集，请选择非私有 .torrent 文件。</AAlert>
+      <AAlert v-if="receipt" :type="receipt.error||receipt.rejected?'warning':'success'" role="status">
+        <strong v-if="receipt.accepted!=null">已接收 {{receipt.accepted}} 项，拒绝 {{receipt.rejected || 0}} 项</strong>
+        <p v-if="receipt.error">{{receipt.error}} <span v-if="receipt.resume_line">（第 {{receipt.resume_line}} 行）</span></p>
+        <p v-for="err in receipt.errors" :key="err.line">第 {{err.line}} 行 · {{err.error}}</p>
+        <p v-if="receipt.accepted">完成校验和批量写入后，可刷新索引查看。</p>
+      </AAlert>
+    </div>
+  </AModal>
 </template>

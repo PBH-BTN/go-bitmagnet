@@ -34,6 +34,7 @@ type WAL struct {
 	MaxRetryMS int    `yaml:"max_retry_interval_ms"`
 }
 type Config struct {
+	Basic         bool `yaml:"-"`
 	Threshold     `yaml:",inline"`
 	Activity      Threshold `yaml:"activity"`
 	MaxBatchBytes int       `yaml:"max_batch_bytes"`
@@ -215,7 +216,14 @@ func (q *Queue) put(tx *bolt.Tx, kind string, t model.Torrent) error {
 		}
 		t = coalesce(kind, older, t)
 	}
-	data, err := json.Marshal(t)
+	var payload any = t
+	if q.cfg.Basic {
+		if kind != "meta" || t.Private {
+			return errors.New("invalid basic stream")
+		}
+		payload = t.Basic()
+	}
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
@@ -281,7 +289,7 @@ func (q *Queue) Add(ctx context.Context, kind string, t model.Torrent) error {
 		if err := q.put(tx, kind, t); err != nil {
 			return err
 		}
-		if kind == "meta" {
+		if kind == "meta" && !q.cfg.Basic {
 			seen := model.Torrent{Scope: t.Scope, ID: t.ID, Source: t.Source, FirstSeen: t.FirstSeen, LastSeen: t.LastSeen}
 			return q.put(tx, "seen", seen)
 		}
@@ -289,7 +297,7 @@ func (q *Queue) Add(ctx context.Context, kind string, t model.Torrent) error {
 	})
 	if err == nil {
 		q.notify(kind)
-		if kind == "meta" {
+		if kind == "meta" && !q.cfg.Basic {
 			q.notify("seen")
 		}
 	}

@@ -188,7 +188,7 @@ func (s *session) retrieve(ctx context.Context, m request, cc crawler.Config) (m
 				cancel()
 				continue
 			}
-			t, additional, err := crawler.FetchI2PInfo(w, c, target, cc.MaxMetadataBytes, cc.SaveFilesThreshold)
+			t, additional, err := cc.FetchI2PInfo(w, c, target)
 			c.Close()
 			cancel()
 			if err == nil && t.Private {

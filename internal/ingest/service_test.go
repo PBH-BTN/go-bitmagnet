@@ -6,15 +6,36 @@ import (
 	"fmt"
 	"magnetharvester/internal/config"
 	"magnetharvester/internal/model"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
+func testWALDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	// A mapped outbox can leave the directory briefly delete-pending on
+	// Windows. The Go tempdir cleanup retries sharing errors but not ENOTEMPTY.
+	if runtime.GOOS == "windows" {
+		t.Cleanup(func() {
+			for delay := time.Millisecond; delay <= 128*time.Millisecond; delay *= 2 {
+				if err := os.RemoveAll(dir); err == nil {
+					return
+				}
+				time.Sleep(delay)
+			}
+			// t.TempDir still owns the final cleanup and error report.
+		})
+	}
+	return dir
+}
+
 func TestGroupedImportAtomicAndDeduplicated(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.Writer.WAL.Directory = t.TempDir()
+	cfg.Writer.WAL.Directory = testWALDir(t)
 	cfg.Writer.FlushMS = 180000
 	cfg.Writer.BatchSize = 1000
 	cfg.Crawler.Enabled = false
@@ -54,7 +75,7 @@ func TestGroupedImportAtomicAndDeduplicated(t *testing.T) {
 func TestFullQueueDoesNotAcceptPartialGroup(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Cache.Pending = 2
-	cfg.Writer.WAL.Directory = t.TempDir()
+	cfg.Writer.WAL.Directory = testWALDir(t)
 	db := &fakeDB{data: map[string][]model.Torrent{}}
 	ctx := context.Background()
 	s, e := Open(cfg, db)
@@ -89,7 +110,7 @@ func (f *fakeDB) Insert(_ context.Context, k string, r []model.Torrent) error {
 }
 func TestIndexScopeAndSnapshot(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.Writer.WAL.Directory = t.TempDir()
+	cfg.Writer.WAL.Directory = testWALDir(t)
 	db := &fakeDB{data: map[string][]model.Torrent{}}
 	ctx := context.Background()
 	hash := strings.Repeat("ab", 20)
@@ -128,7 +149,7 @@ func TestIndexScopeAndSnapshot(t *testing.T) {
 }
 func TestSeedRouting(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.Writer.WAL.Directory = t.TempDir()
+	cfg.Writer.WAL.Directory = testWALDir(t)
 	cfg.I2P.Enabled = true
 	db := &fakeDB{data: map[string][]model.Torrent{}}
 	ctx := context.Background()

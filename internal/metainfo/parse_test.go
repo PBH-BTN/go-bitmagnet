@@ -54,6 +54,7 @@ func TestHybridPaddingAndTruncation(t *testing.T) {
 		"pieces": make([]byte, 40),
 	}
 	raw := bencode.Encode(hybrid)
+	compareInfo(t, raw, nil)
 	h1 := sha1.Sum(raw)
 	h2 := sha256.Sum256(raw)
 	for _, key := range [][]byte{h1[:], h2[:20], h2[:]} {
@@ -119,8 +120,12 @@ func TestInvalidInputs(t *testing.T) {
 func FuzzParse(f *testing.F) {
 	f.Add(bencode.Encode(v1Torrent()))
 	f.Add(bencode.Encode(dict{"info": v1Torrent()}))
+	for _, kind := range []string{"v1", "v2", "hybrid"} {
+		f.Add(bencode.Encode(fixture(kind, 2)))
+		f.Add(bencode.Encode(dict{"info": fixture(kind, 2)}))
+	}
 	f.Fuzz(func(t *testing.T, b []byte) {
-		_, _ = ParseInfo(b, nil, 10)
-		_, _ = ParseTorrent(b, 10)
+		compareInfo(t, b, nil)
+		compareTorrent(t, b)
 	})
 }

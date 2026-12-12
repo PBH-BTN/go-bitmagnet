@@ -15,10 +15,11 @@ import (
 )
 
 type record struct {
-	ID              string
-	Count, Retained int
-	Scraped         int64
-	Private         bool
+	ID       string
+	Count    int   `json:"Count,omitempty"`
+	Retained int   `json:"Retained,omitempty"`
+	Scraped  int64 `json:"Scraped,omitempty"`
+	Private  bool  `json:"Private,omitempty"`
 }
 type entry struct {
 	Key   string

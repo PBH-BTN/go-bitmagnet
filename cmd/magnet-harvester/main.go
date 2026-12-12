@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+	"magnetharvester/internal/classifier"
 	"magnetharvester/internal/config"
 	"magnetharvester/internal/crawler"
 	"magnetharvester/internal/httpapi"
@@ -39,8 +44,14 @@ func execute(ctx context.Context, args []string) error {
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), `Usage: magnet-harvester [-config path] [command]
   run                         Start configured workers and HTTP interface
+  worker list                 List worker keys
+  worker run --keys=http_server,queue_server,dht_crawler,i2p
+                              Start selected configured workers
   config check | config show  Validate or print redacted settings
   migrate | repair-aliases    Manage ClickHouse schema or rebuild v1 lookup
+  reprocess public|i2p        Re-run classification on one index
+  classify NAME               Test local rules without database or network
+  password-hash               Read a password from stdin and output a bcrypt hash
   network check               Initialize transports and check DHT sockets
   network tailscale login NAME
   network tailscale exits NAME`)
@@ -51,6 +62,23 @@ func execute(ctx context.Context, args []string) error {
 		}
 		return err
 	}
+	a := fs.Args()
+	if len(a) == 1 && a[0] == "password-hash" {
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 128))
+		if err != nil {
+			return err
+		}
+		raw = bytes.TrimRight(raw, "\r\n")
+		if len(raw) == 0 || len(raw) > 72 {
+			return errors.New("expected 1 to 72 bytes on stdin")
+		}
+		hash, err := bcrypt.GenerateFromPassword(raw, 12)
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(hash))
+		return nil
+	}
 	if *file == "" {
 		if _, err := os.Stat("config.yml"); !os.IsNotExist(err) {
 			*file = "config.yml"
@@ -60,7 +88,16 @@ func execute(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	a := fs.Args()
+	if cfg.Mode == "full" {
+		// Validate rules and TMDB credentials without establishing a connection.
+		engine, e := classifier.New(classifier.Options{RulesFile: cfg.Classifier.RulesFile, TMDBKey: cfg.Classifier.TMDBKey, Language: cfg.Classifier.Language, Client: &http.Client{Transport: &http.Transport{}}})
+		if e != nil {
+			return e
+		}
+		if len(a) > 1 && a[0] == "classify" {
+			return json.NewEncoder(os.Stdout).Encode(engine.Classify(model.Torrent{Name: strings.Join(a[1:], " ")}))
+		}
+	}
 	switch strings.Join(a, " ") {
 	case "config check":
 		fmt.Println("configuration OK")
@@ -73,6 +110,25 @@ func execute(ctx context.Context, args []string) error {
 		return e
 	case "migrate":
 		return clickhouse.Migrate(ctx, cfg.ClickHouse)
+	case "reprocess public", "reprocess i2p":
+		if cfg.Mode != "full" {
+			return errors.New("reprocessing requires full mode")
+		}
+		if e := clickhouse.Migrate(ctx, cfg.ClickHouse); e != nil {
+			return e
+		}
+		db, e := clickhouse.Open(cfg.ClickHouse)
+		if e != nil {
+			return e
+		}
+		defer db.Close()
+		service, e := ingest.Open(cfg, db)
+		if e != nil {
+			return e
+		}
+		n, e := service.Reprocess(ctx, a[1], false)
+		fmt.Printf("reclassified %d records\n", n)
+		return errors.Join(e, service.Close(ctx))
 	case "repair-aliases":
 		db, e := clickhouse.Open(cfg.ClickHouse)
 		if e != nil {
@@ -84,6 +140,15 @@ func execute(ctx context.Context, args []string) error {
 		return checkNetwork(ctx, cfg)
 	case "", "run":
 		return run(ctx, cfg)
+	case "worker list":
+		fmt.Println("http_server\nqueue_server\ndht_crawler\ni2p")
+		return nil
+	}
+	if len(a) > 1 && a[0] == "worker" && a[1] == "run" {
+		if e := selectWorkers(&cfg, a[2:]); e != nil {
+			return e
+		}
+		return run(ctx, cfg)
 	}
 	if len(a) == 4 && a[0] == "network" && a[1] == "tailscale" {
 		t, ok := cfg.Network.Transports[a[3]]
@@ -94,6 +159,49 @@ func execute(ctx context.Context, args []string) error {
 	}
 	fs.Usage()
 	return errors.New("unknown command")
+}
+
+func selectWorkers(c *config.Config, args []string) error {
+	fs := flag.NewFlagSet("worker run", flag.ContinueOnError)
+	all := fs.Bool("all", false, "run all configured workers")
+	enabled := map[string]bool{}
+	fs.Func("keys", "comma-separated worker keys", func(keys string) error {
+		for key := range strings.SplitSeq(keys, ",") {
+			key = strings.TrimSpace(key)
+			switch key {
+			case "http_server", "queue_server", "dht_crawler", "i2p":
+				enabled[key] = true
+			default:
+				return fmt.Errorf("unknown worker %q", key)
+			}
+		}
+		return nil
+	})
+	if e := fs.Parse(args); e != nil {
+		return e
+	}
+	if fs.NArg() != 0 || *all == (len(enabled) > 0) {
+		return errors.New("provide worker run --all or --keys=...")
+	}
+	if *all {
+		return nil
+	}
+	if enabled["i2p"] && !c.I2P.Enabled || enabled["dht_crawler"] && !c.Crawler.Enabled {
+		return errors.New("selected network worker is disabled by configuration")
+	}
+	if !enabled["http_server"] {
+		c.Server.Listen = ""
+	}
+	if !enabled["queue_server"] {
+		c.Classifier.AutoBackfill = false
+		c.Classifier.TMDBKey = ""
+	}
+	c.Crawler.Enabled = enabled["dht_crawler"]
+	c.I2P.Enabled = enabled["i2p"]
+	if c.Server.Listen == "" && !c.Crawler.Enabled && !c.I2P.Enabled && (c.Mode == "basic" || !c.Classifier.AutoBackfill && c.Classifier.TMDBKey == "") {
+		return errors.New("no active workers selected")
+	}
+	return nil
 }
 
 func checkNetwork(ctx context.Context, c config.Config) error {
@@ -169,6 +277,11 @@ func run(parent context.Context, c config.Config) error {
 		return err
 	}
 	defer db.Close()
+	m, err := network.New(ctx, c.Network)
+	if err != nil {
+		return err
+	}
+	defer m.Close()
 	gate := gatedCatalog{db, make(chan struct{})}
 	service, err := ingest.Open(c, gate)
 	if err != nil {
@@ -198,6 +311,9 @@ func run(parent context.Context, c config.Config) error {
 		for ctx.Err() == nil {
 			op, stop := context.WithTimeout(ctx, 30*time.Second)
 			e := clickhouse.Migrate(op, c.ClickHouse)
+			if e == nil {
+				e = service.ReloadBlocks(op)
+			}
 			stop()
 			if e == nil {
 				close(gate.ready)
@@ -212,16 +328,51 @@ func run(parent context.Context, c config.Config) error {
 			}
 		}
 	})
-	listen(c.Server.Listen, httpapi.New(service, c.Server.Token))
-	listen(c.Metrics.Listen, httpapi.NewMetrics(service, c.Server.Token))
+	listen(c.Server.Listen, httpapi.NewWithAuth(service, c.Server))
+	listen(c.Metrics.Listen, httpapi.NewMetricsWithAuth(service, c.Server))
+	if c.Mode == "full" && (c.Classifier.AutoBackfill || c.Classifier.TMDBKey != "") {
+		workers.Go(func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-gate.ready:
+			}
+			if c.Classifier.AutoBackfill {
+				for _, scope := range []string{"public", "i2p"} {
+					n, e := service.Reprocess(ctx, scope, true)
+					if e != nil {
+						slog.Warn("classification backfill incomplete", "scope", scope, "error", e)
+					} else if n > 0 {
+						slog.Info("classified existing rows", "scope", scope, "count", n)
+					}
+				}
+			}
+			if c.Classifier.TMDBKey != "" {
+				supervise(ctx, "tmdb", func(ctx context.Context) error {
+					t, e := m.Route("http")
+					if e != nil {
+						return e
+					}
+					tr := &http.Transport{DialContext: t.DialContext, TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 45 * time.Second}
+					defer tr.CloseIdleConnections()
+					engine, e := classifier.New(classifier.Options{TMDBKey: c.Classifier.TMDBKey, Language: c.Classifier.Language, Client: &http.Client{Transport: tr, Timeout: 15 * time.Second}})
+					if e != nil {
+						return e
+					}
+					service.RunEnrichment(ctx, engine)
+					return ctx.Err()
+				})
+			}
+		})
+	}
 	if c.Crawler.Enabled {
 		workers.Go(func() {
 			supervise(ctx, "dht", func(ctx context.Context) error {
-				m, e := network.New(ctx, c.Network)
-				if e != nil {
-					return e
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-gate.ready:
 				}
-				defer m.Close()
 				dht, e := m.Route("dht")
 				if e != nil {
 					return e
@@ -237,6 +388,11 @@ func run(parent context.Context, c config.Config) error {
 	if c.I2P.Enabled {
 		workers.Go(func() {
 			supervise(ctx, "i2p", func(ctx context.Context) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-gate.ready:
+				}
 				return i2p.Run(ctx, c.I2P, c.Crawler, service.Hooks(ctx, "i2p"), service.I2PMagnets())
 			})
 		})

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -97,7 +98,7 @@ func TestCatalog(t *testing.T) {
 	}
 	w := request(h, "GET", "/api/search?scope=i2p&q=Ubuntu&category=software&sort=size_desc&limit=12&offset=24&min_size=1024&max_size=9999999999", "", "private")
 	expected := model.Search{Scope: "i2p", Query: "Ubuntu", Category: "software", Sort: "size_desc", Limit: 12, Offset: 24, MinSize: 1024, MaxSize: 9999999999}
-	if w.Code != 200 || db.query != expected {
+	if w.Code != 200 || !reflect.DeepEqual(db.query, expected) {
 		t.Fatal(w.Code, db.query, w.Body)
 	}
 	for _, v := range []string{"limit=101", "offset=-1", "max_size=4&min_size=5", "scope=all", "sort=1", "category=unknown"} {
@@ -131,7 +132,7 @@ func TestUpload(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 	m := db.rows[0]
-	if m.Hash != hash1 || m.TotalSize != 4932407296 || m.Source != "archive" || db.rows[1].Magnet != link || db.rows[1].Scope != "i2p" {
+	if m.Hash != hash1 || m.TotalSize != 4932407296 || m.Source != "archive" || m.Hint == nil || m.Hint.VideoCodec != "x264" || db.rows[1].Magnet != link || db.rows[1].Scope != "i2p" {
 		t.Fatal(db.rows)
 	}
 	raw := `d4:infod6:lengthi1e4:name1:a12:piece lengthi16384e6:pieces20:01234567890123456789ee`
@@ -217,7 +218,7 @@ func TestXML(t *testing.T) {
 			}
 		}
 	}
-	if db.query.Category != "video,software" {
+	if filters := db.query.AnyOf; len(filters) != 2 || filters[0].ContentType != "movie" || filters[1].ContentType != "software,game" {
 		t.Fatal(db.query)
 	}
 	hidden := sample("i2p")

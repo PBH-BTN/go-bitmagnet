@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,7 +17,7 @@ func (c *Client) Detail(ctx context.Context, scope, hash string) (model.Torrent,
 	if !isHash(hash) {
 		return model.Torrent{}, model.ErrNotFound
 	}
-	r, err := c.search(ctx, model.Search{Scope: scope, Query: hash, Limit: 2}, true)
+	r, err := c.Search(ctx, model.Search{Scope: scope, Query: hash, Limit: 2, IncludeFiles: true})
 	if err != nil {
 		return model.Torrent{}, err
 	}
@@ -36,35 +37,152 @@ func isHash(s string) bool {
 	return err == nil
 }
 
-func (c *Client) Search(ctx context.Context, s model.Search) (model.Result, error) {
-	return c.search(ctx, s, false)
+type predicates struct {
+	parts []string
+	args  []any
 }
 
-func (c *Client) search(ctx context.Context, s model.Search, detail bool) (model.Result, error) {
-	out := model.Result{Items: []model.Torrent{}}
-	if s.Scope == "" {
-		s.Scope = "public"
+func (p *predicates) add(sql string, args ...any) {
+	p.parts = append(p.parts, sql)
+	p.args = append(p.args, args...)
+}
+func (p *predicates) sql() string {
+	if len(p.parts) == 0 {
+		return "1"
 	}
-	if s.Limit <= 0 {
-		s.Limit = 50
+	return strings.Join(p.parts, " AND ")
+}
+func (p *predicates) choice(column, raw string) {
+	if raw != "" {
+		p.add(column+" IN (?)", strings.Split(raw, ","))
 	}
-	if s.Limit > 500 || s.Offset < 0 || s.Offset > 1000000 || len(s.Query) > 1024 {
-		return out, errors.New("invalid search bounds")
+}
+
+// Restrict each side of the joins to the same selected keys for detail,
+// management and GraphQL hash lists. Hash values are always bound parameters.
+func keys(s model.Search) (predicates, error) {
+	var p predicates
+	p.add("scope=?", s.Scope)
+	if s.AfterID != "" {
+		p.add("torrent_id>unhex(?)", s.AfterID)
 	}
-	args := []any{s.Scope}
-	where := []string{"scope=?"}
-	add := func(q string, v ...any) { where = append(where, q); args = append(args, v...) }
-	q := strings.TrimSpace(s.Query)
-	if isHash(q) {
-		if len(q) == 64 {
-			add("torrent_id=unhex(?)", q)
-		} else {
-			add("torrent_id IN (SELECT torrent_id FROM torrent_alias_v1 WHERE scope=? AND v1_digest=unhex(?))", s.Scope, q)
+	hashes := s.Hashes
+	if q := strings.TrimSpace(s.Query); isHash(q) {
+		if len(hashes) > 0 {
+			return p, errors.New("overlapping hash filters")
 		}
-	} else {
-		// Preserve quoted phrases while splitting unquoted search terms.
-		parts := strings.Split(q, "\"")
-		for i, part := range parts {
+		hashes = []string{q}
+	}
+	if len(hashes) > 0 {
+		if len(hashes) > 500 {
+			return p, errors.New("too many hashes")
+		}
+		var ids, aliases []string
+		for _, h := range hashes {
+			if !isHash(h) {
+				return p, errors.New("invalid hash")
+			}
+			if len(h) == 64 {
+				ids = append(ids, h)
+			} else {
+				aliases = append(aliases, h)
+			}
+		}
+		var union []string
+		var args []any
+		if len(ids) > 0 {
+			union = append(union, "torrent_id IN (SELECT arrayJoin(arrayMap(h -> unhex(h),?)))")
+			args = append(args, ids)
+		}
+		if len(aliases) > 0 {
+			union = append(union, "torrent_id IN (SELECT torrent_id FROM torrent_alias_v1 WHERE scope=? AND v1_digest IN (SELECT arrayJoin(arrayMap(h -> unhex(h),?))))")
+			args = append(args, s.Scope, aliases)
+		}
+		p.add("("+strings.Join(union, " OR ")+")", args...)
+	}
+	return p, nil
+}
+
+func searchPlan(s model.Search) (string, []any, error) {
+	key, err := keys(s)
+	if err != nil {
+		return "", nil, err
+	}
+	var p predicates
+	switch s.Visibility {
+	case "", "visible":
+		p.add("hidden=0 AND blocked=0")
+	case "hidden":
+		p.add("hidden=1 AND blocked=0")
+	case "blocked":
+		p.add("blocked=1")
+	case "all":
+	default:
+		return "", nil, errors.New("unknown visibility")
+	}
+	if s.PublicOnly {
+		p.add("is_private=0 AND hidden=0 AND blocked=0")
+	}
+	if s.Unclassified {
+		p.add("media.content_type=''")
+	}
+	if s.EnrichBefore != 0 {
+		p.add("enriched_at<?", s.EnrichBefore)
+	}
+	if s.MinSize != 0 {
+		p.add("total_size>=?", s.MinSize)
+	}
+	if s.MaxSize != 0 {
+		p.add("total_size<=?", s.MaxSize)
+	}
+	if s.MinSeeders > 0 {
+		p.add("sd>=?", s.MinSeeders)
+	}
+	p.choice("category", s.Category)
+	p.choice("media.content_type", s.ContentType)
+	p.choice("media.resolution", s.Resolution)
+	p.choice("media.codec", s.Codec)
+	p.choice("media.video_source", s.VideoSource)
+	p.choice("media.imdb_id", s.IMDBID)
+	if len(s.Years) > 0 {
+		p.add("media.year IN (?)", s.Years)
+	}
+	for _, v := range []struct {
+		k string
+		n int
+	}{{"year", s.Year}, {"season", s.Season}, {"episode", s.Episode}, {"tmdb_id", s.TMDBID}} {
+		if v.n != 0 {
+			p.add("media."+v.k+"=?", v.n)
+		}
+	}
+	for _, v := range []struct{ k, raw string }{{"tags", s.Tag}, {"media.languages", s.Language}, {"media.genres", s.Genre}, {"sources", s.Source}} {
+		if v.raw != "" {
+			fn := "hasAny"
+			if v.k == "tags" && s.TagAll || v.k == "sources" && s.SourceAll || v.k == "media.genres" && s.GenreAll {
+				fn = "hasAll"
+			}
+			p.add(fn+"("+v.k+",?)", strings.Split(v.raw, ","))
+		}
+	}
+	if len(s.AnyOf) > 0 {
+		if len(s.AnyOf) > 64 {
+			return "", nil, errors.New("too many alternatives")
+		}
+		var alternatives []string
+		var args []any
+		for _, f := range s.AnyOf {
+			var group predicates
+			group.choice("media.content_type", f.ContentType)
+			group.choice("category", f.Category)
+			group.choice("media.resolution", f.Resolution)
+			alternatives = append(alternatives, "("+group.sql()+")")
+			args = append(args, group.args...)
+		}
+		p.add("("+strings.Join(alternatives, " OR ")+")", args...)
+	}
+	q := strings.TrimSpace(s.Query)
+	if !isHash(q) && q != "" {
+		for i, part := range strings.Split(q, "\"") {
 			terms := strings.Fields(part)
 			if i%2 == 1 {
 				terms = []string{strings.TrimSpace(part)}
@@ -73,59 +191,89 @@ func (c *Client) search(ctx context.Context, s model.Search, detail bool) (model
 				if term == "" {
 					continue
 				}
-				escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term)
-				add("name_query LIKE lowerUTF8(normalizeUTF8NFKC(?))", "%"+escaped+"%")
+				neg := ""
+				if i%2 == 0 && strings.HasPrefix(term, "-") && len(term) > 1 {
+					neg = "NOT "
+					term = term[1:]
+				}
+				escaped := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(term) + "%"
+				expr := "name_query LIKE lowerUTF8(normalizeUTF8NFKC(?)) OR lowerUTF8(normalizeUTF8NFKC(media.title)) LIKE lowerUTF8(normalizeUTF8NFKC(?))"
+				args := []any{escaped, escaped}
+				if s.Files {
+					expr += " OR arrayExists(x -> positionCaseInsensitiveUTF8(x,?)>0,paths)"
+					args = append(args, term)
+				}
+				p.add(neg+"("+expr+")", args...)
 			}
 		}
 	}
-	if s.Category != "" {
-		add("category IN (?)", strings.Split(s.Category, ","))
+	fileCols := ""
+	if s.IncludeFiles || s.Files {
+		fileCols = ",paths,sizes"
 	}
-	if s.MinSize != 0 {
-		add("total_size>=?", s.MinSize)
+	// Materialize the winning row of every versioned stream before applying mutable filters.
+	// PREWHERE on an old edit would resurrect hidden entries.
+	common := fmt.Sprintf(` FROM (
+ SELECT torrent_id,v1,has_v2,name,name_query,base_category,
+  if(revision=0,base_category,edited_category) AS category,
+  if(revision=0,base_media,edited_media) AS media,
+  total_size,file_count,is_private,first_at,last_at,src,sources,observed_at,sd,lc,retained,
+  revision,tags,hidden,blocked,enriched_at%[2]s
+ FROM (SELECT torrent_id,v1,has_v2,name,name_query,category AS base_category,media AS base_media,
+ total_size,file_count,is_private,retained%[2]s FROM torrent_meta FINAL WHERE %[1]s) AS m
+ LEFT JOIN (SELECT torrent_id,revision,tags,hidden,blocked,edited_category,edited_media,enriched_at
+   FROM torrent_edits FINAL WHERE %[1]s) AS e USING(torrent_id)
+ LEFT JOIN (SELECT torrent_id,min(first_seen) AS first_at,max(last_seen) AS last_at,
+   argMax(source,last_seen) AS src,groupUniqArray(source) AS sources FROM torrent_seen WHERE %[1]s GROUP BY torrent_id) AS s USING(torrent_id)
+ LEFT JOIN (SELECT torrent_id,max(observed) AS observed_at,argMax(seeders,observed) AS sd,
+   argMax(leechers,observed) AS lc FROM torrent_health WHERE %[1]s GROUP BY torrent_id) AS h USING(torrent_id)
+ ) AS catalog WHERE %[3]s`, key.sql(), fileCols, p.sql())
+	var args []any
+	for range 4 {
+		args = append(args, key.args...)
 	}
-	if s.MaxSize != 0 {
-		add("total_size<=?", s.MaxSize)
+	return common, append(args, p.args...), nil
+}
+
+const querySettings = " SETTINGS max_execution_time=20,join_use_nulls=0,optimize_move_to_prewhere_if_final=0"
+
+func (c *Client) Search(ctx context.Context, s model.Search) (model.Result, error) {
+	out := model.Result{Items: []model.Torrent{}}
+	if s.Scope == "" {
+		s.Scope = "public"
 	}
-	order := "last_at DESC"
-	switch s.Sort {
-	case "size_desc":
-		order = "total_size DESC"
-	case "size_asc":
-		order = "total_size ASC"
-	case "name":
-		order = "name ASC"
-	case "latest", "":
-	default:
+	if s.Limit <= 0 {
+		s.Limit = 50
+	}
+	if s.Limit > 10000 || s.Offset < 0 || s.Offset > 1000000 || len(s.Query) > 1024 {
+		return out, errors.New("invalid search bounds")
+	}
+	if c.basic {
+		return c.searchBasic(ctx, s)
+	}
+	order := map[string]string{
+		"": "last_at DESC", "latest": "last_at DESC", "oldest": "first_at ASC", "name": "name ASC",
+		"size_desc": "total_size DESC", "size_asc": "total_size ASC", "seeders": "sd DESC", "leechers": "lc DESC",
+		"files_desc": "file_count DESC", "id": "torrent_id ASC", "published": "first_at DESC", "updated_asc": "last_at ASC",
+		"name_desc": "name DESC", "seeders_asc": "sd ASC", "leechers_asc": "lc ASC", "files_asc": "file_count ASC", "id_desc": "torrent_id DESC",
+	}[s.Sort]
+	if order == "" {
 		return out, errors.New("invalid sort")
 	}
+	if s.Sort != "id" && s.Sort != "id_desc" {
+		order += ",torrent_id ASC"
+	}
+	common, args, err := searchPlan(s)
+	if err != nil {
+		return out, err
+	}
 	cols := ""
-	if detail {
-		cols = ", paths, sizes"
+	if s.IncludeFiles {
+		cols = ",paths,sizes"
 	}
-	// Merge versions *before* LIMIT. Restrict observation scans to the single
-	// key on detail pages; no per-item hydration round trips.
-	seenFilter := "scope=?"
-	seenArgs := []any{s.Scope}
-	if isHash(q) {
-		seenFilter += " AND " + where[1]
-		if len(q) == 64 {
-			seenArgs = append(seenArgs, q)
-		} else {
-			seenArgs = append(seenArgs, s.Scope, q)
-		}
-	}
-	sql := fmt.Sprintf(`SELECT lower(hex(torrent_id)),lower(hex(v1)),has_v2,name,category,total_size,file_count,is_private,
- first_at,last_at,src,observed_at,sd,lc%s FROM
- (SELECT torrent_id,v1,has_v2,name,category,total_size,file_count,is_private%s
-  FROM torrent_meta FINAL WHERE %s) AS m
- LEFT JOIN (SELECT torrent_id,min(first_seen) AS first_at,max(last_seen) AS last_at,
- argMax(source,last_seen) AS src FROM torrent_seen WHERE %s GROUP BY torrent_id) AS s USING (torrent_id)
- LEFT JOIN (SELECT torrent_id,max(observed) AS observed_at,argMax(seeders,observed) AS sd,
- argMax(leechers,observed) AS lc FROM torrent_health WHERE %s GROUP BY torrent_id) AS h USING (torrent_id)
- ORDER BY %s, torrent_id ASC LIMIT %d OFFSET %d SETTINGS max_execution_time=20,join_use_nulls=0`, cols, cols, strings.Join(where, " AND "), seenFilter, seenFilter, order, s.Limit+1, s.Offset)
-	args = append(args, seenArgs...)
-	args = append(args, seenArgs...)
+	sql := `SELECT lower(hex(torrent_id)),lower(hex(v1)),has_v2,name,category,total_size,file_count,is_private,
+ first_at,last_at,src,observed_at,sd,lc,base_category,toJSONString(media),revision,tags,hidden,blocked,enriched_at,sources,retained>0` +
+		cols + common + fmt.Sprintf(" ORDER BY %s LIMIT %d OFFSET %d", order, s.Limit+1, s.Offset) + querySettings
 	rows, err := c.conn.Query(ctx, sql, args...)
 	if err != nil {
 		return out, err
@@ -137,22 +285,29 @@ func (c *Client) search(ctx context.Context, s model.Search, detail bool) (model
 			break
 		}
 		t := model.Torrent{Scope: s.Scope, Files: []model.File{}}
-		var v2, priv uint8
+		var v2, priv, hidden, blocked uint8
 		var sd, lc uint32
 		var at time.Time
 		var paths []string
 		var sizes []uint64
-		dst := []any{&t.ID, &t.V1, &v2, &t.Name, &t.Category, &t.TotalSize, &t.FileCount, &priv, &t.FirstSeen, &t.LastSeen, &t.Source, &at, &sd, &lc}
-		if detail {
+		var media string
+		dst := []any{&t.ID, &t.V1, &v2, &t.Name, &t.Category, &t.TotalSize, &t.FileCount, &priv, &t.FirstSeen, &t.LastSeen, &t.Source, &at, &sd, &lc, &t.BaseCategory, &media, &t.Revision, &t.Tags, &hidden, &blocked, &t.EnrichedAt}
+		dst = append(dst, &t.Sources, &t.HasFilesInfo)
+		if s.IncludeFiles {
 			dst = append(dst, &paths, &sizes)
 		}
 		if err = rows.Scan(dst...); err != nil {
+			return out, err
+		}
+		if err = json.Unmarshal([]byte(media), &t.Media); err != nil {
 			return out, err
 		}
 		if v2 != 0 {
 			t.V2 = t.ID
 		}
 		t.Private = priv != 0
+		t.Hidden = hidden != 0
+		t.Blocked = blocked != 0
 		if at.UnixMilli() > 0 {
 			t.Seeders = &sd
 			t.Leechers = &lc
@@ -162,5 +317,48 @@ func (c *Client) search(ctx context.Context, s model.Search, detail bool) (model
 		}
 		out.Items = append(out.Items, t)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return out, err
+	}
+	if err = rows.Close(); err != nil {
+		return out, err
+	}
+	if s.Facets {
+		err = c.facets(ctx, common, args, &out)
+	}
+	return out, err
+}
+
+// A single additional aggregation serves all selected facets, independent of
+// page size. Bound both the label count per facet and the response payload.
+func (c *Client) facets(ctx context.Context, common string, args []any, out *model.Result) error {
+	sql := `SELECT facet.1 AS k,facet.2 AS value,count() AS n FROM (
+  SELECT arrayJoin(arrayConcat(
+   [('total','*'),('category',toString(category)),('content_type',media.content_type),
+   ('resolution',media.resolution),('codec',media.codec),('video_source',media.video_source),
+   ('year',if(media.year=0,'',toString(media.year)))],
+   arrayMap(x -> ('source',toString(x)),sources),
+   arrayMap(x -> ('language',x),arrayDistinct(media.languages)),
+   arrayMap(x -> ('genre',x),arrayDistinct(media.genres)),
+   arrayMap(x -> ('tag',x),arrayDistinct(tags))
+  )) AS facet` + common + `) WHERE facet.2!='' GROUP BY k,value ORDER BY k,n DESC,value LIMIT 100 BY k` + querySettings
+	rows, err := c.conn.Query(ctx, sql, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	out.Facets = make(map[string][]model.Bucket)
+	for rows.Next() {
+		var key string
+		var b model.Bucket
+		if err = rows.Scan(&key, &b.Value, &b.Count); err != nil {
+			return err
+		}
+		if key == "total" {
+			out.Total = b.Count
+		} else {
+			out.Facets[key] = append(out.Facets[key], b)
+		}
+	}
+	return rows.Err()
 }

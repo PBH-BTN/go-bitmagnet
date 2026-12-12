@@ -4,17 +4,19 @@
 
 ## 认证与探针
 
-`server.token` 可通过 `MH_SERVER_TOKEN` 设置。监听非回环地址时必须配置。WebUI 登录令牌存放在当前标签页的 sessionStorage，退出登录后清除。API 使用 `Authorization: Bearer <token>` 或 `X-API-Key`，只有 Torznab 也接受 `apikey` 查询参数。避免将带令牌的 URL 写入日志。跨机器访问建议通过 HTTPS 反向代理，并限制访问来源。
+启用鉴权后使用账号会话、`Authorization: Bearer <token>` 或 `X-API-Key`。仅 Torznab 接受 `apikey` 查询参数。详见[登录与权限](access.md)和[控制台使用说明](ui.md)。
 
 | 路径 | 认证 | 语义 |
 |---|---|---|
 | `GET /`、`GET /assets/...` | 无 | 应用页面和静态资源，名单见 `/assets/licenses.txt` |
 | `GET /healthz` | 无 | HTTP 服务可应答时返回 200 |
 | `GET /readyz` | 无 | 最近数据库检查成功返回 200，失败返回 503 |
-| `GET /metrics` | 使用服务令牌 | Prometheus 文本格式，指标前缀 `magnetharvester_` |
-| `GET /api/status` | 使用服务令牌 | 本进程的发现量、命中量、累积写入量、缓冲、WAL 字节数、最近写入时间和路由配置 |
+| `GET /api/session` | 无 | 当前角色、登录方式和索引模式 |
+| `POST /api/session`、`DELETE /api/session` | 密码登录或当前会话 | 登录与注销 |
+| `GET /metrics` | 任一角色 | Prometheus 文本格式，指标前缀 `magnetharvester_` |
+| `GET /api/status` | 任一角色 | 本进程的发现量、命中量、累积写入量、缓冲、WAL 字节数、最近写入时间和路由配置 |
 
-配置 `metrics.listen` 可另开只提供探针和 Prometheus 的监听地址。`crawler_enabled`、`i2p_enabled` 表示配置状态，不保证节点当前可达。`written` 仅统计成功写入的种子元数据行，排除发现时间、导入线索和活跃度采样。重放时同一种子可重复计入。`batches` 统计所有写入流的成功批次。当前使用单个令牌，获得令牌的客户端可以访问两个网络范围的记录和导入接口。
+配置 `metrics.listen` 可另开只提供探针和 Prometheus 的监听地址。`crawler_enabled`、`i2p_enabled` 表示配置状态，不保证节点当前可达。`written` 统计成功写入的种子行，排除发现时间、导入线索和活跃度采样。重放时同一种子可重复计入。`batches` 统计所有写入流的成功批次。
 
 以下示例使用 PowerShell 7，假设调用端也从 `MH_SERVER_TOKEN` 读取令牌。
 
@@ -34,9 +36,13 @@ Invoke-RestMethod "$base/api/status" -Headers $headers
 | 参数 | 规则 |
 |---|---|
 | `scope` | `public`（默认）或 `i2p` |
-| `q` | 名称关键词、双引号短语、40 位十六进制 v1、64 位内部 ID 或完整 v2。最多 1024 字节 |
-| `category` | 单个 `video`、`audio`、`book`、`software`、`image`、`other`，省略时全部分类 |
-| `sort` | `latest`（默认）、`size_desc`、`size_asc` 或 `name` |
+| `q` | 名称关键词、双引号短语、排除词（如 `-beta`）、40 位十六进制 v1、64 位内部 ID 或完整 v2。最多 1024 字节 |
+| `category` | `video`、`audio`、`book`、`software`、`image`、`other`，省略时全部分类 |
+| `content_type`、`source`、`tag`、`language`、`genre`、`resolution`、`codec`、`imdb_id`、`video_source` | 与 category 一样支持逗号分隔多选，同一维度满足其中一项即可。`tag_all=true` 要求同时具备所选标签 |
+| `year`、`season`、`episode`、`tmdb_id`、`min_seeders` | 非负整数 |
+| `facets`、`files` | `facets=true` 获取总数和分面统计。`files=true` 同时检索已保存的文件路径 |
+| `visibility` | `visible`（默认）。管理员还可使用 `hidden`、`blocked`、`all` |
+| `sort` | `latest`（默认）、`oldest`、`size_desc`、`size_asc`、`name`、`seeders`、`leechers`、`files_desc` |
 | `min_size`、`max_size` | 字节数，包含边界。省略或使用 0 表示不设相应限制 |
 | `limit`、`offset` | 默认 25 和 0，分别允许 1–100 和 0–100000。跨页期间数据可能变化 |
 
@@ -50,15 +56,34 @@ if ($page.items.Count) {
 }
 ```
 
-常见错误为 400 参数无效、401 令牌无效、404 查无详情、503 查询服务暂不可用。JSON 错误包含 `error`。
+基本模式只返回 `scope`、`id`（哈希别名）、`v1`、`v2`、`name` 和 `total_size`。支持名称、哈希、大小和分页，按名称或大小排序，不记录时间。使用只适用于完整模式的分类条件会得到空结果。
+
+常见错误为 400 参数无效、401 未登录或令牌无效、403 权限不足、404 查无详情、503 查询服务暂不可用。JSON 错误包含 `error`。
+
+## 批量管理与导出
+
+完整模式下管理员可向 `POST /api/manage` 提交 JSON。`ids` 取自搜索结果的 64 位十六进制 `id`，一次最多 100 条。成功返回 `updated`。以下操作把本次查询返回的记录打上标签。
+
+```powershell
+$body = @{scope='public'; ids=@($page.items.id); action='add_tags'; tags=@('Linux')} | ConvertTo-Json -Compress
+Invoke-RestMethod "$base/api/manage" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+```
+
+- `add_tags`、`remove_tags`、`set_tags` 使用 `tags` 数组，最多 64 个标签，每个不超过 96 字节。`set_tags` 传空数组可清空。
+- `classify` 使用 `category` 或 `content_type`。`reclassify` 重新按本地规则分类。
+- `hide` 隐藏，`block` 还会阻止后续采集和导入，`restore` 恢复可见。操作可撤销，保留原数据。
+
+`GET /api/export` 接受搜索筛选条件和排序，忽略分页并按 NDJSON 导出前 10000 条。`X-Has-More: true` 表示还有更多记录，可缩小筛选范围。导出结果可作为线索再次导入，不能恢复原始 .torrent。
 
 ## 导入
 
-`POST /api/import` 与 `POST /import` 共用处理器。整个请求使用 URL 上的 `scope`，缺省为公网。选择 `i2p` 时请显式指定 `?scope=i2p`。支持以下输入。
+管理员可使用 `POST /api/import` 与 `POST /import`。整个请求使用 URL 上的 `scope`，缺省为公网。选择 `i2p` 时请显式指定 `?scope=i2p`。每条 JSON 中指定的 scope 须与请求一致。
 
 - 原始 .torrent 字节，建议 `Content-Type: application/x-bittorrent`。也可上传单个 multipart 文件，文件须为第一个字段。
 - UTF-8 磁力链接，每行一条，使用 `text/plain`。
-- 逐行 JSON，使用 `application/x-ndjson`。支持 `infoHash` 或 `hash`、`name`、`size`、`private`、`source`，也可提供 `magnet`。其他 bitmagnet 分类、外部 ID 和日期提示暂不保存。哈希字段接受 40 或 64 位十六进制值。
+- 逐行 JSON，使用 `application/x-ndjson`。支持 `infoHash` 或 `hash`、`name`、`size`、`private`、`source`，也可提供 `magnet`。哈希字段接受 40 或 64 位十六进制值。完整模式还可保存[分类、外部 ID 和日期提示](../internal/model/hint.go)，通过 `X-Import-Id` 或 `importId` 标记批次（最多 128 字节）。提示独立保存，不覆盖已验证的索引内容。
+
+基本模式拒绝私有种子，磁力和 JSON 线索仅在已启用相应网络采集器时接收，不落盘。未启用采集时可导入非私有 .torrent。
 
 HTTP 层最多接收 64 MiB，原始 .torrent 最大 32 MiB，文本单行须小于 1 MiB。解析器和本地队列还会检查元数据与资源限制。大批导入宜拆分发送。
 
@@ -84,26 +109,9 @@ Invoke-RestMethod "$base/import" -Method Post -Headers $headers -ContentType 'ap
 | 413 | 超出请求、单行或文件限制，已接收的前缀不会回滚 |
 | 503 | 队列背压。等待 `Retry-After`，从 `resume_line` 指定的原始行重新提交，第一行为 1 |
 
-## Torznab
+## Torznab 与 GraphQL
 
-`GET /torznab/api` 和 `GET /torznab` 支持 `t=caps`、`t=search`，响应 XML。分类号为 2000 视频、3000 音频、4000 软件、7000 电子书、8000 其他和 100001 图片。多选使用逗号分隔的 `cat`。仅返回有磁力链接的公网非私有记录。`total` 是基于页内条目和是否还有下一页的下界提示，未执行全表计数。暂不支持专用电影、剧集、季集号或外部 ID 查询。
-
-```powershell
-Invoke-RestMethod "$base/torznab/api?t=caps" -Headers $headers
-Invoke-RestMethod "$base/torznab/api?t=search&q=ubuntu&cat=4000&limit=10" -Headers $headers
-```
-
-## GraphQL
-
-`POST /graphql` 接收 JSON。当前提供只读的 `torrentContent.search` 子集，每请求最多执行一次检索，请求体上限 16 KiB。`input` 支持 `queryString`、`scope`、`category`、`sort`、`limit` 和 `offset`。文件大小以十进制字符串返回，避免 32 位整数溢出。检查返回的 `errors` 字段。上游的分面、标签、队列和变更操作均未开放。
-
-```powershell
-$body = @{
-    query = 'query Find($input:TorrentContentSearchQueryInput) { torrentContent { search(input:$input) { hasNextPage items { id title contentType infoHash torrent { scope name size infoHashV2 filesCount private } } } } }'
-    variables = @{ input = @{ scope = 'public'; queryString = 'ubuntu'; limit = 10 } }
-} | ConvertTo-Json -Depth 5
-Invoke-RestMethod "$base/graphql" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
-```
+参见[客户端兼容性说明](compat.md)。Torznab 提供 `/torznab` 与 `/torznab/api`，支持通用及影视、音乐、书籍专用检索，具体以 `t=caps` 返回值为准。`POST /graphql` 支持查询、分面统计和受权限保护的标签与重分类操作。
 
 ## WebUI 开发与测试
 

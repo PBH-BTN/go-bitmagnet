@@ -68,7 +68,12 @@ func TestClickHouse(t *testing.T) {
 	a.Seeders = &n
 	a.Leechers = &n
 	insert("health", a)
+	a.Hint = &model.Hint{Title: "external", ImportID: "import-one", ContentType: "movie"}
 	insert("hint", a)
+	var hintTitle string
+	if err = c.conn.QueryRow(ctx, "SELECT JSONExtractString(attributes,'title') FROM torrent_hints WHERE import_id='import-one'").Scan(&hintTitle); err != nil || hintTitle != "external" {
+		t.Fatal(err, hintTitle)
+	}
 	for _, hash := range []string{a.V1, a.ID} {
 		got, e := c.Detail(ctx, "public", hash)
 		if e != nil || len(got.Files) != 2 || got.ID != a.ID || got.V1 != a.V1 || got.V2 != a.ID || got.FirstSeen.Unix() != 50 || got.LastSeen.Unix() != 101 || got.Seeders == nil || *got.Seeders != 13 {
@@ -87,5 +92,39 @@ func TestClickHouse(t *testing.T) {
 	r, e := c.Search(ctx, model.Search{Query: "LINUX", Limit: 1})
 	if e != nil || !r.HasMore || len(r.Items) != 1 || r.Items[0].ID != b.ID {
 		t.Fatalf("latest: %+v %v", r, e)
+	}
+	a.Media = model.Media{Title: "Example Series", ContentType: "tv_show", Year: 2024, Season: 1, Episode: 2, Languages: []string{"en", "zh"}, Genres: []string{"Drama"}, Resolution: "1080p", Codec: "H.265", VideoSource: "WEB-DL", TMDBID: 345}
+	a.Revision = 4
+	a.Tags = []string{"中文", "Test"}
+	insert("edit", a)
+	for _, s := range []model.Search{
+		{Hashes: []string{a.ID, b.V2}, Tag: "中文,Test", TagAll: true, Facets: true, Source: "dht", Genre: "Drama", Year: 2024, Language: "zh", MinSeeders: 2},
+		{Query: "Series -nonexistent", ContentType: "tv_show", Season: 1, Episode: 2, Resolution: "1080p", Codec: "H.265", TMDBID: 345},
+		{Query: "b", Files: true, Hashes: []string{a.V1, b.ID}, AnyOf: []model.Filter{{ContentType: "movie"}, {Resolution: "1080p"}}},
+		{Sort: "id", AfterID: strings.Repeat("00", 32), ContentType: "tv_show", PublicOnly: true, EnrichBefore: 1},
+	} {
+		r, e := c.Search(ctx, s)
+		if e != nil || len(r.Items) != 1 || r.Items[0].ID != a.ID || r.Items[0].Title != "Example Series" || r.Items[0].Year != 2024 {
+			t.Fatalf("advanced %+v: %+v %v", s, r, e)
+		}
+		if s.Facets && (r.Total != 1 || len(r.Facets["tag"]) != 2 || len(r.Facets["language"]) != 2 || len(r.Facets["source"]) != 1) {
+			t.Fatalf("facets %+v", r)
+		}
+	}
+	a.Revision = 6
+	a.Blocked = true
+	insert("edit", a)
+	a.Revision = 5
+	a.Blocked = false
+	insert("edit", a)
+	insert("meta", a)
+	if _, e := c.Detail(ctx, "public", a.V1); e != model.ErrNotFound {
+		t.Fatalf("blocked result %v", e)
+	}
+	if list, e := c.Blocked(ctx); e != nil || len(list) != 1 || list[0].V1 != a.V1 || list[0].V2 != a.ID {
+		t.Fatal("blocklist", list, e)
+	}
+	if r, e := c.Search(ctx, model.Search{Visibility: "blocked", Facets: true}); e != nil || r.Total != 1 || !r.Items[0].Blocked {
+		t.Fatal(r, e)
 	}
 }

@@ -20,6 +20,7 @@ type Transport interface {
 }
 
 type Config struct {
+	Basic                 bool     `yaml:"-"`
 	Enabled               bool     `yaml:"enabled"`
 	IPv4                  bool     `yaml:"ipv4"`
 	IPv6                  bool     `yaml:"ipv6"`

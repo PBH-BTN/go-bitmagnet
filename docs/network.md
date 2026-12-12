@@ -1,6 +1,6 @@
 # 采集出口和独立数据库连接
 
-将 [config.example.yml](../config.example.yml) 复制为 `config.yml`，修改 `network`。公网采集器实际使用 `dht`（多目标 UDP 和引导域名解析）与 `metadata`（到 Peer 的 TCP）。两条路由默认均为 `direct`，需要代理时分别指定。`http` 和 `tracker_udp` 可保留为扩展路由，当前公网爬虫不会主动联系 Tracker。I2P 使用[独立的 SAM 会话](../deploy/i2p/README.md)。
+将 [config.example.yml](../config.example.yml) 复制为 `config.yml`，修改 `network`。公网采集器使用 `dht`（多目标 UDP 和引导域名解析）与 `metadata`（到 Peer 的 TCP）。两条路由默认均为 `direct`，需要代理时分别指定。完整模式启用 [TMDB](classifier.md) 时还需显式指定 `network.routes.http`。当前公网爬虫不会主动联系 Tracker。I2P 使用[独立的 SAM 会话](../deploy/i2p/README.md)。
 
 ```yaml
 network:

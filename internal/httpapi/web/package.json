@@ -7,7 +7,7 @@
     "test": "node tests/run.mjs"
   },
   "dependencies": {
-    "lucide-vue-next": "^0.544.0",
+    "@arco-design/web-vue": "^2.59.0",
     "vue": "3.5.22"
   },
   "devDependencies": {

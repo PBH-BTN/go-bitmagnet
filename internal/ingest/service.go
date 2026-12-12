@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"magnetharvester/internal/classifier"
 	"magnetharvester/internal/config"
 	"magnetharvester/internal/crawler"
 	"magnetharvester/internal/metainfo"
@@ -29,6 +30,9 @@ type Catalog interface {
 	Ping(context.Context) error
 }
 type Service struct {
+	edits   sync.Mutex
+	engine  *classifier.Engine
+	blocked atomic.Pointer[map[string]bool]
 	Catalog
 	cfg                                config.Config
 	q                                  *writer.Queue
@@ -41,15 +45,29 @@ type Service struct {
 }
 
 func Open(c config.Config, db Catalog) (*Service, error) {
+	var engine *classifier.Engine
+	if c.Mode != "basic" {
+		var err error
+		engine, err = classifier.New(classifier.Options{RulesFile: c.Classifier.RulesFile})
+		if err != nil {
+			return nil, err
+		}
+	}
 	dataset := sha256.Sum256([]byte(c.ClickHouse.Address + "/" + c.ClickHouse.Database))
 	state := filepath.Join(c.Writer.WAL.Directory, fmt.Sprintf("%x", dataset[:12]))
 	wc := c.Writer
+	if c.Mode == "basic" {
+		c.Crawler.SaveFilesThreshold = 0
+		wc.Basic = true
+		state = filepath.Join(state, "basic")
+	}
 	wc.WAL.Directory = state
 	idx := newIndex(c, filepath.Join(state, "known.jsonl"))
 	if e := idx.load(); e != nil {
 		slog.Warn("cache snapshot ignored", "error", e)
 	}
 	srv := &Service{Catalog: db, cfg: c, idx: idx, started: time.Now(), seeds: make(chan string, min(c.Cache.Pending, 4096)), magnets: make(chan string, min(c.Cache.Pending, 512))}
+	srv.engine = engine
 	q, err := writer.Open(wc, db, c.Cache.Pending, c.Cache.Activity, func(t model.Torrent) { idx.publish(t, true) }, func(t model.Torrent) { idx.publish(t, false) })
 	if err != nil {
 		return nil, err
@@ -60,9 +78,17 @@ func Open(c config.Config, db Catalog) (*Service, error) {
 func (s *Service) Close(ctx context.Context) error { return errors.Join(s.q.Close(ctx), s.idx.save()) }
 func (s *Service) I2PMagnets() <-chan string       { return s.magnets }
 func (s *Service) Monitor(ctx context.Context) {
+	updated := time.Now()
 	for ctx.Err() == nil {
 		op, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s.dbOK.Store(s.Ping(op) == nil)
+		if s.cfg.Mode == "full" && s.dbOK.Load() && time.Since(updated) > 5*time.Minute {
+			if err := s.ReloadBlocks(op); err == nil {
+				updated = time.Now()
+			} else {
+				slog.Warn("blocklist refresh failed", "error", err)
+			}
+		}
 		cancel()
 		select {
 		case <-ctx.Done():
@@ -78,12 +104,27 @@ func (s *Service) Stats() model.Stats {
 	v.Pending = len(s.idx.active) + len(s.idx.staged)
 	s.idx.mu.Unlock()
 	s.q.Stats(&v)
+	v.Mode = s.cfg.Mode
+	v.ProcessorEnabled = s.cfg.Mode == "full" && (s.cfg.Classifier.AutoBackfill || s.cfg.Classifier.TMDBKey != "")
 	return v
 }
 func (s *Service) store(ctx context.Context, t model.Torrent) error {
-	now := time.Now().UTC()
-	t.FirstSeen = now
-	t.LastSeen = now
+	for _, key := range blockKeys(t) {
+		if s.denied(key) {
+			return model.ErrBlocked
+		}
+	}
+	if s.cfg.Mode == "basic" {
+		if t.Private {
+			return errors.New("basic mode rejects private torrents")
+		}
+		t = t.Basic().Torrent()
+	} else {
+		t.Media = s.engine.Classify(t)
+		now := time.Now().UTC()
+		t.FirstSeen = now
+		t.LastSeen = now
+	}
 	s.idx.publish(t, false)
 	err := s.q.Add(ctx, "meta", t)
 	if err != nil {
@@ -102,7 +143,7 @@ func (s *Service) Hooks(ctx context.Context, scope string) crawler.Hooks {
 		source = "i2p"
 		seeds = nil
 	}
-	return crawler.Hooks{
+	hooks := crawler.Hooks{
 		Seeds: seeds,
 		Requeue: func(hash, magnet string) bool {
 			if scope != "i2p" {
@@ -119,11 +160,14 @@ func (s *Service) Hooks(ctx context.Context, scope string) crawler.Hooks {
 			}
 		},
 		Claim: func(hash string) bool {
+			if s.denied(scope + ":" + hash) {
+				return false
+			}
 			s.discovered.Add(1)
 			ok, id := s.idx.claim(scope + ":" + hash)
 			if !ok {
 				s.hits.Add(1)
-				if id != "" {
+				if id != "" && s.cfg.Mode != "basic" {
 					now := time.Now().UTC()
 					if e := s.q.Add(ctx, "seen", model.Torrent{Scope: scope, ID: id, Source: source, FirstSeen: now, LastSeen: now}); e != nil {
 						s.failed.Add(1)
@@ -145,7 +189,7 @@ func (s *Service) Hooks(ctx context.Context, scope string) crawler.Hooks {
 			s.idx.finish(scope+":"+hash, false)
 			return nil
 		},
-		NeedScrape: func(hash string) bool { return s.idx.scrape(scope+":"+hash, true) != "" },
+		NeedScrape: func(hash string) bool { return !s.denied(scope+":"+hash) && s.idx.scrape(scope+":"+hash, true) != "" },
 		Scrape: func(hash string, sd, lc uint32) {
 			id := s.idx.scrape(scope+":"+hash, false)
 			if id == "" {
@@ -156,6 +200,11 @@ func (s *Service) Hooks(ctx context.Context, scope string) crawler.Hooks {
 			}
 		},
 	}
+	if s.cfg.Mode == "basic" {
+		hooks.NeedScrape = nil
+		hooks.Scrape = nil
+	}
+	return hooks
 }
 
 func normalizeHash(s string) (string, error) {
@@ -216,7 +265,13 @@ func (s *Service) Import(ctx context.Context, m model.Import) error {
 	if err := defaults(&m); err != nil {
 		return err
 	}
-	t, err := metainfo.ParseTorrent(m.Torrent, s.cfg.Crawler.SaveFilesThreshold)
+	var t model.Torrent
+	var err error
+	if s.cfg.Mode == "basic" {
+		t, err = metainfo.ParseBasicTorrent(m.Torrent)
+	} else {
+		t, err = metainfo.ParseTorrent(m.Torrent, s.cfg.Crawler.SaveFilesThreshold)
+	}
 	if err != nil {
 		return err
 	}
@@ -248,10 +303,19 @@ func (s *Service) ImportBatch(ctx context.Context, items []model.Import) error {
 		if e != nil {
 			return e
 		}
+		if s.denied(m.Scope + ":" + hash) {
+			return model.ErrBlocked
+		}
 		if len(m.Name) > 4096 {
 			return errors.New("import name too long")
 		}
-		rows = append(rows, model.Torrent{Scope: m.Scope, ID: hash, Name: m.Name, TotalSize: m.TotalSize, Private: m.Private, Source: m.Source, LastSeen: time.Now().UTC()})
+		if s.cfg.Mode == "basic" {
+			if m.Private || (m.Scope == "public" && !s.cfg.Crawler.Enabled) || (m.Scope == "i2p" && !s.cfg.I2P.Enabled) {
+				return errors.New("basic mode requires a torrent file or enabled lookup")
+			}
+		} else {
+			rows = append(rows, model.Torrent{Scope: m.Scope, ID: hash, Name: m.Name, TotalSize: m.TotalSize, Private: m.Private, Source: m.Source, LastSeen: time.Now().UTC(), Hint: m.Hint})
+		}
 		if !m.Private {
 			if m.Scope == "public" && s.cfg.Crawler.Enabled {
 				public = append(public, hash)
@@ -283,6 +347,6 @@ func (s *Service) ImportBatch(ctx context.Context, items []model.Import) error {
 	for _, m := range i2p {
 		s.magnets <- m
 	}
-	s.imported.Add(uint64(len(rows)))
+	s.imported.Add(uint64(len(items)))
 	return nil
 }

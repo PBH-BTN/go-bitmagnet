@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/crypto/bcrypt"
 	"magnetharvester/internal/crawler"
 	"magnetharvester/internal/i2p"
 	"magnetharvester/internal/network"
@@ -20,9 +21,57 @@ import (
 )
 
 type Server struct {
-	Listen string `yaml:"listen"`
-	Token  string `yaml:"token,omitempty"`
+	Listen             string `yaml:"listen"`
+	Token              string `yaml:"token,omitempty"`
+	ReaderToken        string `yaml:"reader_token,omitempty"`
+	Username           string `yaml:"username"`
+	Password           string `yaml:"password,omitempty"`
+	PasswordHash       string `yaml:"password_hash,omitempty"`
+	ReaderUsername     string `yaml:"reader_username"`
+	ReaderPassword     string `yaml:"reader_password,omitempty"`
+	ReaderPasswordHash string `yaml:"reader_password_hash,omitempty"`
+	SessionMinutes     int    `yaml:"session_minutes"`
+	SecureCookie       bool   `yaml:"secure_cookie"`
 }
+
+func (s Server) PasswordEnabled() bool {
+	return s.Password != "" || s.PasswordHash != "" || s.ReaderPassword != "" || s.ReaderPasswordHash != ""
+}
+func (s Server) Enabled() bool { return s.Token != "" || s.ReaderToken != "" || s.PasswordEnabled() }
+
+func (s Server) validate() error {
+	if s.SessionMinutes < 1 || s.SessionMinutes > 43200 {
+		return errors.New("invalid server.session_minutes")
+	}
+	if s.Token != "" && s.Token == s.ReaderToken {
+		return errors.New("admin and reader tokens must differ")
+	}
+	if s.Username == s.ReaderUsername && s.PasswordEnabled() {
+		return errors.New("server usernames must differ")
+	}
+	for _, pair := range [][3]string{{s.Username, s.Password, s.PasswordHash}, {s.ReaderUsername, s.ReaderPassword, s.ReaderPasswordHash}} {
+		user, pass, hash := pair[0], pair[1], pair[2]
+		if pass == "" && hash == "" {
+			continue
+		}
+		if strings.TrimSpace(user) == "" || pass != "" && hash != "" || pass != "" && strings.TrimSpace(pass) == "" {
+			return errors.New("configure a username with either password or password_hash")
+		}
+		if hash != "" {
+			cost, err := bcrypt.Cost([]byte(hash))
+			if err != nil || cost > 16 || len(hash) != 60 {
+				return errors.New("invalid bcrypt password hash or cost")
+			}
+		}
+	}
+	for _, v := range []string{s.Token, s.ReaderToken} {
+		if v != "" && strings.TrimSpace(v) == "" {
+			return errors.New("blank token")
+		}
+	}
+	return nil
+}
+
 type Cache struct {
 	Known      int  `yaml:"known_hash_capacity"`
 	Pending    int  `yaml:"pending_hash_capacity"`
@@ -32,6 +81,13 @@ type Cache struct {
 	Persistent bool `yaml:"persistent"`
 }
 type Config struct {
+	Mode       string `yaml:"mode"`
+	Classifier struct {
+		RulesFile    string `yaml:"rules_file"`
+		TMDBKey      string `yaml:"tmdb_key,omitempty"`
+		Language     string `yaml:"language"`
+		AutoBackfill bool   `yaml:"auto_backfill"`
+	} `yaml:"classifier"`
 	Server  Server `yaml:"server"`
 	Metrics struct {
 		Listen string `yaml:"listen"`
@@ -45,13 +101,20 @@ type Config struct {
 }
 
 func Defaults() Config {
-	return Config{
+	c := Config{
+		Mode:       "full",
 		Server:     Server{Listen: "127.0.0.1:8080"},
 		ClickHouse: clickhouse.DefaultConfig(), Crawler: crawler.DefaultConfig(),
 		Cache:  Cache{1000000, 50000, 100000, 3600, 200000, true},
 		Writer: writer.DefaultConfig(), I2P: i2p.DefaultConfig(),
 		Network: network.Config{Routes: map[string]string{"dht": "direct", "metadata": "direct"}, Transports: map[string]network.TransportConfig{}},
 	}
+	c.Classifier.Language = "zh-CN"
+	c.Server.Username = "admin"
+	c.Server.ReaderUsername = "reader"
+	c.Server.SessionMinutes = 720
+	c.Classifier.AutoBackfill = true
+	return c
 }
 
 func Load(path string) (Config, error) {
@@ -72,6 +135,11 @@ func Load(path string) (Config, error) {
 	}
 	if e := applyEnv(reflect.ValueOf(&c).Elem(), "MH"); e != nil {
 		return c, e
+	}
+	c.ClickHouse.Basic = c.Mode == "basic"
+	c.Crawler.Basic = c.ClickHouse.Basic
+	if c.ClickHouse.Basic {
+		c.Crawler.SaveFilesThreshold = 0
 	}
 	return c, c.Validate()
 }
@@ -124,6 +192,15 @@ func applyEnv(v reflect.Value, prefix string) error {
 	return nil
 }
 func (c Config) Validate() error {
+	if err := c.Server.validate(); err != nil {
+		return err
+	}
+	if c.Mode != "full" && c.Mode != "basic" {
+		return errors.New("mode must be full or basic")
+	}
+	if c.Mode == "full" && c.Classifier.TMDBKey != "" && c.Network.Routes["http"] == "" {
+		return errors.New("classifier.tmdb_key requires an explicit network.routes.http exit")
+	}
 	for _, addr := range []string{c.Server.Listen, c.Metrics.Listen} {
 		if addr == "" {
 			continue
@@ -133,8 +210,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("invalid listen address %q", addr)
 		}
 		ip, _ := netip.ParseAddr(host)
-		if !ip.IsLoopback() && host != "localhost" && strings.TrimSpace(c.Server.Token) == "" {
-			return errors.New("server.token required when listening outside loopback")
+		if !ip.IsLoopback() && host != "localhost" && !c.Server.Enabled() {
+			return errors.New("server credentials required when listening outside loopback")
 		}
 	}
 	if c.Server.Listen == "" {
@@ -156,7 +233,13 @@ func (c Config) Show() ([]byte, error) {
 		return ""
 	}
 	c.ClickHouse.Password = redact(c.ClickHouse.Password)
+	c.Classifier.TMDBKey = redact(c.Classifier.TMDBKey)
 	c.Server.Token = redact(c.Server.Token)
+	c.Server.ReaderToken = redact(c.Server.ReaderToken)
+	c.Server.Password = redact(c.Server.Password)
+	c.Server.PasswordHash = redact(c.Server.PasswordHash)
+	c.Server.ReaderPassword = redact(c.Server.ReaderPassword)
+	c.Server.ReaderPasswordHash = redact(c.Server.ReaderPasswordHash)
 	c.I2P.Trackers = append([]string(nil), c.I2P.Trackers...)
 	for i, tracker := range c.I2P.Trackers {
 		c.I2P.Trackers[i] = redact(tracker)

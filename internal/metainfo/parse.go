@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"math/bits"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,7 +39,7 @@ func ParseTorrent(data []byte, limit int) (model.Torrent, error) {
 	if err != nil {
 		return model.Torrent{}, err
 	}
-	return parse(outer.Dict("info"), raw, nil, limit, outer)
+	return parse(outer.Dict("info"), raw, nil, limit, outer, false)
 }
 
 // ParseInfo handles BEP 9. target may be nil, a 20-byte wire key or a full
@@ -51,10 +52,10 @@ func ParseInfo(data, target []byte, limit int) (model.Torrent, error) {
 	if err != nil {
 		return model.Torrent{}, err
 	}
-	return parse(info, raw, target, limit, nil)
+	return parse(info, raw, target, limit, nil, false)
 }
 
-func parse(d bencode.Dict, raw, target []byte, limit int, outer bencode.Dict) (model.Torrent, error) {
+func parse(d bencode.Dict, raw, target []byte, limit int, outer bencode.Dict, basic bool) (model.Torrent, error) {
 	var empty model.Torrent
 	if limit < 0 {
 		return empty, errors.New("negative retained file limit")
@@ -101,6 +102,21 @@ func parse(d bencode.Dict, raw, target []byte, limit int, outer bencode.Dict) (m
 	if !matched {
 		return empty, errHash
 	}
+	tree := treeReader{piece: uint64(pl), wrapped: outer != nil, layers: outer.Dict("piece layers")}
+	if v2 {
+		if outer["piece layers"] != nil && tree.layers == nil {
+			return empty, errLayer
+		}
+		tree.verified = make(map[string]uint64)
+	}
+	if basic {
+		total, err := tree.basicLayout(d, name, v1, v2)
+		if err != nil {
+			return empty, err
+		}
+		t.TotalSize = total
+		return t, nil
+	}
 	var files layout
 	if v1 {
 		if err := files.readV1(d, name, uint64(pl), v2); err != nil {
@@ -108,10 +124,6 @@ func parse(d bencode.Dict, raw, target []byte, limit int, outer bencode.Dict) (m
 		}
 	}
 	if v2 {
-		tree := treeReader{piece: uint64(pl), wrapped: outer != nil, layers: outer.Dict("piece layers"), verified: make(map[string]uint64)}
-		if outer["piece layers"] != nil && tree.layers == nil {
-			return empty, errLayer
-		}
 		if err := tree.walk(d.Dict("file tree"), ""); err != nil {
 			return empty, err
 		}
@@ -215,6 +227,10 @@ func (l *layout) readV1(d bencode.Dict, name string, piece uint64, hybrid bool) 
 			span += size
 		}
 	}
+	return checkPieceCount(d, span, piece)
+}
+
+func checkPieceCount(d bencode.Dict, span, piece uint64) error {
 	pieces, ok := d["pieces"].([]byte)
 	if !ok || len(pieces)%20 != 0 || uint64(len(pieces)/20) != ceil(span, piece) {
 		return errors.New("invalid v1 piece count")
@@ -251,21 +267,8 @@ func (r *treeReader) walk(d bencode.Dict, path string) error {
 			return errLayout
 		}
 		root := leaf.Bytes("pieces root")
-		if n > 0 && len(root) != 32 || n == 0 && leaf["pieces root"] != nil {
-			return errLayer
-		}
-		if r.wrapped && uint64(n) > r.piece {
-			k := string(root)
-			if prev, ok := r.verified[k]; ok {
-				if prev != uint64(n) {
-					return errLayer
-				}
-			} else {
-				if !checkLayer(r.layers.Bytes(k), root, uint64(n), r.piece) {
-					return errLayer
-				}
-				r.verified[k] = uint64(n)
-			}
+		if err := r.checkRoot(uint64(n), root, leaf["pieces root"] != nil); err != nil {
+			return err
 		}
 		return r.add(path, uint64(n))
 	}
@@ -285,30 +288,54 @@ func (r *treeReader) walk(d bencode.Dict, path string) error {
 	return nil
 }
 
+func (r *treeReader) checkRoot(n uint64, root []byte, hasRoot bool) error {
+	if n > 0 && len(root) != 32 || n == 0 && hasRoot {
+		return errLayer
+	}
+	if r.wrapped && n > r.piece {
+		k := string(root)
+		if prev, ok := r.verified[k]; ok {
+			if prev != n {
+				return errLayer
+			}
+		} else {
+			if !checkLayer(r.layers.Bytes(k), root, n, r.piece) {
+				return errLayer
+			}
+			r.verified[k] = n
+		}
+	}
+	return nil
+}
+
 func checkLayer(layer, root []byte, size, piece uint64) bool {
-	if len(layer)%32 != 0 || uint64(len(layer)/32) != ceil(size, piece) {
+	if len(layer) == 0 || len(layer) > maxInput || len(layer)%32 != 0 || uint64(len(layer)/32) != ceil(size, piece) {
 		return false
 	}
-	// BEP 52 padding is zero at the 16 KiB leaf level, then hashed upwards.
-	var pad [32]byte
+	// A 64 MiB layer has at most 2^21 leaves. Precompute the padding
+	// subtree at each height, then read the supplied hashes in place.
+	var pads [22][32]byte
 	for step := uint64(16384); step < piece; step *= 2 {
-		pad = pair(pad, pad)
+		pads[0] = pair(pads[0], pads[0])
 	}
-	hashes := slices.Clone(layer)
-	for len(hashes) > 32 {
-		out := hashes[:0]
-		for i := 0; i < len(hashes); i += 64 {
-			right := pad
-			if i+32 < len(hashes) {
-				right = [32]byte(hashes[i+32:])
-			}
-			h := pair([32]byte(hashes[i:]), right)
-			out = append(out, h[:]...)
-		}
-		hashes = out
-		pad = pair(pad, pad)
+	height := bits.Len(uint(len(layer)/32 - 1))
+	for i := 1; i < height; i++ {
+		pads[i] = pair(pads[i-1], pads[i-1])
 	}
-	return bytes.Equal(hashes, root)
+	sum := layerRoot(layer, pads[:height+1])
+	return bytes.Equal(sum[:], root)
+}
+
+func layerRoot(layer []byte, pads [][32]byte) [32]byte {
+	height := len(pads) - 1
+	if len(layer) == 0 {
+		return pads[height]
+	}
+	if height == 0 {
+		return [32]byte(layer)
+	}
+	split := min(len(layer), 32<<(height-1))
+	return pair(layerRoot(layer[:split], pads[:height]), layerRoot(layer[split:], pads[:height]))
 }
 func pair(a, b [32]byte) [32]byte {
 	var block [64]byte

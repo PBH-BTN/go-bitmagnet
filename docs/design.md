@@ -2,7 +2,9 @@
 
 **设计基线 · 2026-12-12**　对照 [bitmagnet main 的 e31b30d](https://github.com/bitmagnet-io/bitmagnet/tree/e31b30d7351c269dc801876f92ebc59d31fee545)。本文保留设计目标与上游研究记录。首版实现、已知限制和启动步骤见 [README](../README.md)，可直接使用的配置见 [config.example.yml](../config.example.yml)。
 
-首版把文件目录拆成同一行的 paths 和 sizes 数组，分类在解析完整目录时完成。待发送批次使用本地 bbolt 事务队列，内存保留已知、待处理和冷却状态。现阶段未启用设计中的批量回查、外部增强与高级管理功能。下文的 SQL 验证脚本是独立实验，实际表结构由 [schema.sql](../internal/storage/clickhouse/schema.sql) 管理。
+当前实现将两种索引隔离。完整模式将文件路径和大小存为同一行的数组，提供[分类与外部增强](classifier.md)、分面搜索和批量管理。基本模式只写名称、哈希和总大小，按网络范围隔离。待发送批次使用本地 bbolt 事务队列，内存保留已知、待处理和冷却状态。采集时没有逐条远程查询。两种模式共用[鉴权](access.md)和 [Vue 控制台](ui.md)。
+
+下文保留最初的架构提案和 SQL 实验。实际表结构见 [schema.sql](../internal/storage/clickhouse/schema.sql) 和 [basic.go](../internal/storage/clickhouse/basic.go)，实际配置以 [config.example.yml](../config.example.yml) 为准。
 
 [源码对照](#upstream) · [存储模型](#storage) · [批量写入](#batch) · [网络出口](#network) · [配置示例](#config) · [SQL 实测](#verification) · [实施计划](#delivery)
 

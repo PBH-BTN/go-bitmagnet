@@ -17,10 +17,14 @@ func (d Dict) Dict(k string) Dict         { x, _ := d[k].(Dict); return x }
 func (d Dict) Int(k string) (int64, bool) { x, ok := d[k].(int64); return x, ok }
 
 type decoder struct {
-	b      []byte
-	budget int
-	strict bool
-	info   []byte
+	b         []byte
+	budget    int
+	strict    bool
+	info      []byte
+	compact   bool
+	infoDepth int
+	inInfo    bool
+	listCount int
 }
 
 var invalid = errors.New("invalid bencode or limit exceeded")
@@ -28,7 +32,7 @@ var invalid = errors.New("invalid bencode or limit exceeded")
 // Message reads one dictionary. BEP 9 data frames have a trailing binary piece.
 func Message(b []byte) (Dict, []byte, error) {
 	p := decoder{b: b, budget: 4096}
-	v, err := p.value(0)
+	v, err := p.value(0, true)
 	d, ok := v.(Dict)
 	if err != nil || !ok {
 		return nil, nil, invalid
@@ -39,8 +43,23 @@ func Message(b []byte) (Dict, []byte, error) {
 // Info returns the root dictionary for raw info, or the enclosing .torrent
 // dictionary and the literal encoded info value when wrapped is true.
 func Info(b []byte, wrapped bool) (Dict, []byte, error) {
-	p := decoder{b: b, budget: 250000, strict: true}
-	v, err := p.value(0)
+	return info(b, wrapped, false)
+}
+
+// CompactInfo validates the same strict bencode as Info but returns Cursors
+// for files and file tree. Unused torrent fields are validated and skipped.
+func CompactInfo(b []byte, wrapped bool) (Dict, []byte, error) {
+	return info(b, wrapped, true)
+}
+
+func info(b []byte, wrapped, compact bool) (Dict, []byte, error) {
+	p := decoder{b: b, budget: 250000, strict: true, compact: compact}
+	if wrapped {
+		p.infoDepth = 1
+	} else {
+		p.inInfo = true
+	}
+	v, err := p.value(0, true)
 	d, ok := v.(Dict)
 	if err != nil || !ok || len(p.b) != 0 {
 		return nil, nil, invalid
@@ -54,14 +73,18 @@ func Info(b []byte, wrapped bool) (Dict, []byte, error) {
 	return d, p.info, nil
 }
 
-func (p *decoder) value(depth int) (any, error) {
+func (p *decoder) value(depth int, keep bool) (any, error) {
 	p.budget--
 	if len(p.b) == 0 || p.budget < 0 || depth > 64 {
 		return nil, invalid
 	}
 	c := p.b[0]
 	if c >= '0' && c <= '9' {
-		return p.str()
+		b, err := p.str()
+		if !keep {
+			return nil, err
+		}
+		return b, err
 	}
 	p.b = p.b[1:]
 	switch c {
@@ -70,23 +93,33 @@ func (p *decoder) value(depth int) (any, error) {
 		if i <= 0 || i > 20 {
 			return nil, invalid
 		}
-		raw := string(p.b[:i])
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || strconv.FormatInt(n, 10) != raw {
+		raw := p.b[:i]
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil || raw[0] == '+' || i > 1 && (raw[0] == '0' || raw[0] == '-' && raw[1] == '0') {
 			return nil, invalid
 		}
 		p.b = p.b[i+1:]
+		if !keep {
+			return nil, nil
+		}
 		return n, nil
 	case 'l', 'd':
 		var d Dict
 		var a []any
-		if c == 'd' {
+		if keep && c == 'd' {
 			d = make(Dict)
 		}
-		var prev string
+		var prev []byte
+		count := 0
 		for len(p.b) > 0 {
 			if p.b[0] == 'e' {
 				p.b = p.b[1:]
+				if !keep {
+					if p.compact && depth == p.infoDepth+1 && c == 'l' {
+						p.listCount = count
+					}
+					return nil, nil
+				}
 				if c == 'd' {
 					return d, nil
 				}
@@ -98,18 +131,44 @@ func (p *decoder) value(depth int) (any, error) {
 				if err != nil || len(b) > 4096 {
 					return nil, invalid
 				}
-				key = string(b)
-				if _, exists := d[key]; exists || (p.strict && key < prev) {
+				if p.strict && prev != nil && bytes.Compare(b, prev) <= 0 {
 					return nil, invalid
 				}
-				prev = key
+				prev = b
+				if keep {
+					key = string(b)
+					if _, exists := d[key]; exists {
+						return nil, invalid
+					}
+				}
 			}
 			start := p.b
-			v, err := p.value(depth + 1)
+			count++
+			save, view := keep, false
+			if keep && p.compact && c == 'd' {
+				if depth == 0 && p.infoDepth == 1 {
+					save = key == "info" || key == "piece layers"
+					p.inInfo = key == "info"
+				} else if depth == p.infoDepth && p.inInfo {
+					switch key {
+					case "file tree", "files":
+						save, view = false, true
+						p.listCount = 0
+					case "pieces", "length", "piece length", "name", "name.utf-8", "private", "meta version":
+					default:
+						save = false
+					}
+				}
+			}
+			v, err := p.value(depth+1, save)
 			if err != nil {
 				return nil, err
 			}
-			if c == 'l' {
+			if view {
+				d[key] = Cursor{b: start[:len(start)-len(p.b)], Count: p.listCount}
+			} else if !save {
+				continue
+			} else if c == 'l' {
 				a = append(a, v)
 			} else {
 				d[key] = v

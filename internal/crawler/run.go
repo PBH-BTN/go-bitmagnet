@@ -300,7 +300,7 @@ func (r *runner) retrieve(ctx context.Context, ap netip.AddrPort, key []byte) (m
 		return model.Torrent{}, err
 	}
 	defer conn.Close()
-	return fetch(ctx, conn, key, r.cfg.MaxMetadataBytes, r.cfg.SaveFilesThreshold, &r.budget, nil)
+	return fetch(ctx, conn, key, r.cfg, &r.budget, nil)
 }
 
 func (r *runner) scrape(ctx context.Context, c *client, to netip.AddrPort, hash string, wire []byte) {

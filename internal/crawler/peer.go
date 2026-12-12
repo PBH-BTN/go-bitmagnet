@@ -29,14 +29,19 @@ var errProtocol = errors.New("invalid BitTorrent metadata exchange")
 // FetchInfo retrieves only the BEP 9 info dictionary over a caller-provided
 // stream. No addresses from the handshake are used. The caller closes conn.
 func FetchInfo(ctx context.Context, conn net.Conn, target []byte, maxBytes, limit int) (model.Torrent, error) {
-	return fetch(ctx, conn, target, maxBytes, limit, nil, nil)
+	return fetch(ctx, conn, target, Config{MaxMetadataBytes: maxBytes, SaveFilesThreshold: limit}, nil, nil)
 }
 
 // FetchI2PInfo enables the I2P-only peer exchange extension. Peers are
 // Destination digests, never IP addresses. They are usable only in this swarm.
 func FetchI2PInfo(ctx context.Context, conn net.Conn, target []byte, maxBytes, limit int) (model.Torrent, [][32]byte, error) {
+	return (Config{MaxMetadataBytes: maxBytes, SaveFilesThreshold: limit}).FetchI2PInfo(ctx, conn, target)
+}
+
+// FetchI2PInfo applies the configured parser mode to an I2P-only stream.
+func (cfg Config) FetchI2PInfo(ctx context.Context, conn net.Conn, target []byte) (model.Torrent, [][32]byte, error) {
 	var peers [][32]byte
-	t, err := fetch(ctx, conn, target, maxBytes, limit, nil, &peers)
+	t, err := fetch(ctx, conn, target, cfg, nil, &peers)
 	if err == nil {
 		t.Scope, t.Source = "i2p", "i2p"
 		return t, nil, nil
@@ -44,7 +49,7 @@ func FetchI2PInfo(ctx context.Context, conn net.Conn, target []byte, maxBytes, l
 	return t, peers, err
 }
 
-func fetch(ctx context.Context, conn net.Conn, target []byte, maxBytes, limit int, budget *byteBudget, peers *[][32]byte) (model.Torrent, error) {
+func fetch(ctx context.Context, conn net.Conn, target []byte, cfg Config, budget *byteBudget, peers *[][32]byte) (model.Torrent, error) {
 	var zero model.Torrent
 	if len(target) != 20 && len(target) != 32 {
 		return zero, errProtocol
@@ -89,7 +94,7 @@ func fetch(ctx context.Context, conn net.Conn, target []byte, maxBytes, limit in
 	if pex, _ := hs.Dict("m").Int("i2p_pex"); pex < 1 || pex > 255 {
 		peers = nil
 	}
-	if len(extra) != 0 || !ok || !negotiated || size <= 0 || size > int64(maxBytes) || size > 64<<20 || remote <= 0 || remote > 255 {
+	if len(extra) != 0 || !ok || !negotiated || size <= 0 || size > int64(cfg.MaxMetadataBytes) || size > 64<<20 || remote <= 0 || remote > 255 {
 		return zero, fmt.Errorf("%w: invalid handshake or metadata size", errProtocol)
 	}
 	if budget != nil {
@@ -144,7 +149,10 @@ func fetch(ctx context.Context, conn net.Conn, target []byte, maxBytes, limit in
 		received++
 		skipped = 0
 	}
-	return metainfo.ParseInfo(raw, target, limit)
+	if cfg.Basic {
+		return metainfo.ParseBasicInfo(raw, target)
+	}
+	return metainfo.ParseInfo(raw, target, cfg.SaveFilesThreshold)
 }
 
 func sendExtended(w io.Writer, id byte, d bencode.Dict) error {

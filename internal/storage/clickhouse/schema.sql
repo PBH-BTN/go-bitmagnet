@@ -40,3 +40,19 @@ CREATE TABLE IF NOT EXISTS torrent_hints (
   scope LowCardinality(String), hash String, source LowCardinality(String),
   name String, total_size UInt64, is_private UInt8, observed DateTime64(3, 'UTC')
 ) ENGINE = ReplacingMergeTree(observed) ORDER BY (scope, hash, source);
+
+ALTER TABLE torrent_hints ADD COLUMN IF NOT EXISTS import_id String,
+  ADD COLUMN IF NOT EXISTS attributes String CODEC(ZSTD(3));
+
+ALTER TABLE torrent_meta ADD COLUMN IF NOT EXISTS media Tuple(title String, content_type String, resolution String, codec String, video_source String,
+    release_group String, imdb_id String, overview String, poster_path String, year UInt32, season UInt32,
+    episode UInt32, tmdb_id UInt32, languages Array(String), genres Array(String));
+
+CREATE TABLE IF NOT EXISTS torrent_edits (
+  scope LowCardinality(String), torrent_id FixedString(32), v1 String, has_v2 UInt8,
+  revision UInt64, tags Array(String), hidden UInt8, blocked UInt8,
+  edited_category LowCardinality(String), edited_media Tuple(title String, content_type String, resolution String, codec String, video_source String,
+    release_group String, imdb_id String, overview String, poster_path String, year UInt32, season UInt32,
+    episode UInt32, tmdb_id UInt32, languages Array(String), genres Array(String)),
+  enriched_at UInt64
+) ENGINE = ReplacingMergeTree(revision) ORDER BY (scope, torrent_id);

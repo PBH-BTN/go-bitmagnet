@@ -1,7 +1,19 @@
 # Copy to config.yml. CLI flags precede commands. Use MH_... to override.
+# full: all metadata. basic: separate index with name, info hashes and size only.
+mode: full
 server:
   listen: "127.0.0.1:8080"
   token: "${MH_SERVER_TOKEN}"
+  username: admin
+  password: ""
+  # Optionally store bcrypt in password_hash instead of a plaintext password.
+  password_hash: ""
+  reader_username: reader
+  reader_password: ""
+  reader_password_hash: ""
+  reader_token: ""
+  session_minutes: 720
+  secure_cookie: false
 metrics:
   # /metrics is also served on the main port.
   listen: ""
@@ -36,6 +48,12 @@ writer:
     max_size_mb: 4096
     retry_interval_ms: 1000
     max_retry_interval_ms: 60000
+classifier:
+  # Empty key keeps all classification local. Set network.routes.http explicitly for TMDB.
+  rules_file: ""
+  tmdb_key: ""
+  language: zh-CN
+  auto_backfill: true
 crawler:
   enabled: true
   ipv4: true
@@ -55,6 +73,7 @@ network:
   routes:
     dht: direct
     metadata: direct
+    # http: proxy
   transports:
     proxy:
       type: http

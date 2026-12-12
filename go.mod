@@ -7,6 +7,7 @@ require (
 	github.com/graphql-go/graphql v0.8.1
 	go.etcd.io/bbolt v1.5.1
 	go.yaml.in/yaml/v3 v3.0.5
+	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	tailscale.com v1.106.5
@@ -56,7 +57,6 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
-	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/oauth2 v0.37.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect

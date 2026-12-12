@@ -2,9 +2,22 @@
 
 一个用 Go 和 ClickHouse 实现的自托管 BitTorrent 元数据索引器。可以从公网 DHT 发现种子，也可以导入 .torrent、磁力链接或逐行 JSON。程序不下载种子中的文件内容。
 
-**首版实现**　已接通主动 DHT 采样、BEP 9 元数据获取、v1/v2/Hybrid 校验、文件类型分类、批量写入、搜索、HTTP API 与中文 WebUI。I2P 单独处理指定种子的查找。网络实测边界见下文。
+支持主动 DHT 采样、BEP 9 元数据获取、v1/v2/Hybrid 校验、批量去重写入和两种索引模式。内嵌的中文控制台使用 Vue 3 与 Arco Design Vue。管理员可导入、分类、维护标签和屏蔽记录。只读用户可检索、导出可见记录和查看运行状态。
 
-[出口配置](docs/network.md) · [I2P 节点](docs/i2p.md) · [WebUI 与 API](docs/api.md) · [设计与上游源码对照](docs/design.md) · [配置示例](config.example.yml)
+[登录与权限](docs/access.md) · [WebUI](docs/ui.md) · [HTTP API](docs/api.md) · [Torznab 与 GraphQL](docs/compat.md) · [分类与 TMDB](docs/classifier.md) · [出口配置](docs/network.md) · [I2P 节点](docs/i2p.md) · [设计与上游源码对照](docs/design.md) · [配置示例](config.example.yml)
+
+![完整模式下的种子检索](docs/screenshots/full.png)
+
+## 选择索引模式
+
+在 `config.yml` 顶层设置 `mode: basic` 或 `mode: full`，也可使用环境变量 `MH_MODE` 覆盖。重启后生效。
+
+| 模式 | 持久化内容 | 可用功能 |
+|---|---|---|
+| `full`（默认） | 名称、哈希、大小、文件目录前缀、分类、标签、来源、发现时间、活跃度等 | 文件名搜索、分面筛选、批量管理、可选 TMDB 增强和专用 Torznab 查询 |
+| [`basic`](docs/screenshots/basic.png) | 名称、v1/v2 infohash、总大小，另用 `scope` 隔离公网与 I2P | 按名称、哈希、大小检索，复制磁力、导入和导出。关闭分类、文件列表、活跃度采样和持久化线索 |
+
+基本模式使用独立的 `torrent_basic` 表，按 `(scope, v1, v2)` 用 ReplacingMergeTree 去重，查询使用 FINAL。两种模式分开维护本地队列和已知哈希，切换时不会删除或转换原有记录。网络采集仍需临时接收并验证 info 字典才能可靠取得名称与总大小。基本模式只解析所需字段，拒绝私有种子，磁力和 JSON 线索只投递到已启用采集器的内存队列。
 
 ## 在本机启动
 
@@ -16,13 +29,16 @@ $env:MH_CLICKHOUSE_ADDRESS = 'ch.example.net:9440'
 $env:MH_CLICKHOUSE_TLS = 'true'
 $env:MH_CLICKHOUSE_USERNAME = 'indexer'
 $env:MH_CLICKHOUSE_PASSWORD = '<替换为实际密码>'
+$env:MH_SERVER_PASSWORD = Read-Host '设置管理员密码' -MaskInput
 # 先只导入本地文件，验证数据库和检索。准备好出口后再打开公网采集。
 $env:MH_CRAWLER_ENABLED = 'false'
 .\bin\magnet-harvester.exe --config config.yml config check
 .\bin\magnet-harvester.exe --config config.yml run
 ```
 
-打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，导入一个 .torrent，等待元数据批次发送后即可按名称或哈希搜索。导入磁力或 JSON 线索时，仅保存提示并投递给对应采集器。元数据校验成功后才进入搜索结果。禁用网络采集时可以直接导入 .torrent。
+以上示例使用 PowerShell 7。打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，用 `admin` 和刚设置的密码登录，导入一个 .torrent，等待批次发送后即可按名称或哈希搜索。只有成功获取并校验过元数据的种子才进入搜索结果。
+
+未设置任何凭据时仅允许回环监听，本机直接获得管理员权限。通过反向代理发布前也要设置凭据。长期部署可使用 bcrypt 密码哈希和独立的只读 API 令牌，见[登录与权限](docs/access.md)。
 
 默认启用公网采集，`dht` 和 `metadata` 都是直连。希望全程经代理时，在首次启用采集前显式设置这两条路由。`network check` 检查配置、初始化出口和打开数据报端点，不会用公网探测来判断出口可达性。
 
@@ -67,7 +83,9 @@ docker compose logs -f harvester
 - 每批在本地 bbolt 持久队列中按键合并。网络失败会退避重试。已确认的旧批次不会删掉发送期间到达的新版本。默认目录为 `./data/wal`，运行实例必须独占该目录。不要在有积压时清理它。数据库地址或库名变化会使用不同的子目录。
 - `cache.persistent` 在正常关机时保存本地已知哈希快照。若数据库在原地址重置，停机后只清理相应 `known.jsonl`，保留 `outbox.db`。导入和发现写入成功以本机队列接收为准。未校验的网络任务只在内存中调度，重启后可能需要重新投递提示。
 - ClickHouse 固定使用宿主机网络，连接池与所有采集出口隔离。TLS 开启时校验证书。全局系统路由、透明代理和外置 VPN 仍由运维环境控制。
-- 搜索默认使用公网范围，同一条种子在 I2P 中单独建档。私有种子不由爬虫对外查找。显式导入的私有元数据在相应范围可见，服务令牌持有者可以访问两个范围。
+- 搜索默认使用公网范围，同一条种子在 I2P 中单独建档。私有种子不由爬虫对外查找。完整模式显式导入的私有记录也对只读用户可见。两个角色均可访问两个范围。
+
+可通过 `worker list` 查看任务，使用 `worker run --keys=http_server,queue_server` 按需选择任务。网络任务仍受配置开关控制。多实例请分别设置本地 WAL 目录。
 
 ## 构建和验证
 
@@ -99,5 +117,5 @@ docker run --rm --network none magnet-harvester:local config check
 ## 目前的边界
 
 - 公网实现主动查询与 DHT scrape，不充当公开入站 DHT 服务器。I2P 由 SAM Router 参与网络，应用在收到指定哈希后查找，未实现自主 I2P 全网采样。
-- 搜索覆盖名称、哈希、类别和大小。文件列表默认保存前 100 项，未保存分片哈希，无法由数据库恢复原始 .torrent。GraphQL 和 Torznab 只实现 [API 文档](docs/api.md) 中列出的子集。
-- 上游相似功能的完整分类工作流、外部影视信息增强、管理端重分类、标签与删除、多用户权限和亿级容量测试仍待完成。公网真实代理、真实 Tailscale Exit Node 和 I2P 互通须在相应网络环境中验证。
+- 完整模式文件列表默认保存前 100 项，未保存分片哈希，无法由数据库恢复原始 .torrent。GraphQL 和 Torznab 的覆盖范围见[兼容性说明](docs/compat.md)。
+- 当前采用两种固定角色、YAML 分类规则和可撤销的隐藏或屏蔽操作。尚未实现上游完整工作流语言、物理删除和历史队列看板。未完成亿级压测，公网代理、真实 Tailscale Exit Node 和 I2P 互通须在相应网络环境中验证。

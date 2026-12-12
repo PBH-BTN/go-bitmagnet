@@ -1,328 +1,243 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import { Activity, AlertCircle, ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Check, Copy, Database,
-  File, FilterX, Globe, KeyRound, Library, LogOut, Magnet, RefreshCw, Search, UploadCloud, X } from 'lucide-vue-next'
+import { Alert as AAlert, Badge as ABadge, Button as AButton, Card as ACard, Form as AForm, FormItem as AFormItem, Input as AInput, InputPassword as AInputPassword, Layout as ALayout, LayoutContent as ALayoutContent, LayoutHeader as ALayoutHeader, Space as ASpace, Spin as ASpin, TabPane as ATabPane, Tabs as ATabs, Tag as ATag, TypographyTitle as ATypographyTitle } from '@arco-design/web-vue'
+import { IconApps, IconDashboard, IconLock, IconPoweroff, IconRefresh, IconSafe, IconUpload, IconUser } from '@arco-design/web-vue/es/icon'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import mark from './mark.svg'
-import { categories, scopes, when, formatBytes, displayHash, magnet, message, type Page,
-  type Status, type Scope, type Torrent, type Category, type Receipt } from './catalog'
+import { message, type Scope, type Status, type Session, type Receipt } from './catalog'
+import { defaults, toParams, type Fields } from './filters'
 import Dashboard from './Dashboard.vue'
-import Modal from './Modal.vue'
+import CatalogView from './CatalogView.vue'
 import Upload from './Upload.vue'
 
+const account=ref<Session>({authenticated:false,role:'',token_enabled:true,password_enabled:false})
+const basic=computed(()=>(status.value?.mode || account.value.mode)==='basic')
+const admin=computed(()=>account.value.role==='admin')
 const status=ref<Status>()
 const badStatus=ref(false)
-const tab=ref<'catalog'|'status'>('catalog')
 const token=ref(sessionStorage.getItem('mh.token')||'')
-const auth=ref(false)
-const secret=ref('')
+const credentials=reactive({username:'',password:'',secret:''})
+const loginMode=ref('token')
 const authError=ref('')
+const checking=ref(false)
+const ready=ref(false)
 const upload=ref(false)
-const category=ref<Category>('')
-const scope=ref<Scope>('public')
-const search=ref('')
-const committed=ref('')
-const sort=ref('latest')
-const size=ref('')
-const busy=ref(false)
-const error=ref('')
-const results=ref<Page>()
 const recent=ref<number[]>([])
-const offset=ref(0)
-const limit=25
-const detail=ref<Torrent>()
-const detailOpen=ref(false)
-const detailError=ref('')
-const copied=ref('')
-const manual=ref('')
-const queryBox=ref<HTMLInputElement>()
-const filters=[
-  ['不限大小',''],['小于 100 MiB','0:104857599'],['100 MiB 至 1 GiB','104857600:1073741823'],
-  ['1 至 10 GiB','1073741824:10737418239'],['10 GiB 及以上','10737418240:']
-]
-let resetCopy=0, interval=0, requestID=0, detailID=0, epoch=0
-let checking=false
+const samplesAt=ref<number[]>([])
+const scope=ref<Scope>('public')
+const catalog=ref<InstanceType<typeof CatalogView>>()
+const dashboard=ref<InstanceType<typeof Dashboard>>()
+const active=ref<'catalog'|'status'>(location.hash==='#status'?'status':'catalog')
+let lastCatalog=active.value==='catalog'?location.hash:''
+let interval=0, epoch=0, legacy=false
 
-function logout() {
+function resetSession(clearLocation:boolean) {
   epoch++
-  requestID++
   token.value=''
+  credentials.secret=''
+  credentials.password=''
   sessionStorage.removeItem('mh.token')
-  auth.value=true
+  account.value={...account.value,authenticated:false,role:''}
   upload.value=false
-  closeDetail()
-  results.value=undefined
-  committed.value=''
-  search.value=''
   scope.value='public'
-  category.value=''
-  size.value=''
-  sort.value='latest'
-  tab.value='catalog'
   status.value=undefined
   recent.value=[]
-  manual.value=''
+  samplesAt.value=[]
+  if(clearLocation){
+    active.value='catalog'
+    lastCatalog=''
+    history.replaceState(null,'',location.pathname)
+  }
 }
 
-async function api<T>(url:string, init: RequestInit = {}):Promise<T>{
+async function api<T>(url:string, init:RequestInit={}):Promise<T>{
   const head=new Headers(init.headers)
-  if (token.value) head.set('Authorization','Bearer '+token.value)
+  if(token.value)head.set('Authorization','Bearer '+token.value)
   const version=epoch
+  const deadline=AbortSignal.timeout(init.method==='POST'||url.startsWith('/api/export?')?120000:25000)
   let response
-  try { response=await fetch(url,{...init,headers:head,signal:AbortSignal.timeout(init.method==='POST'?120000:20000)}) }
-  catch { throw new Error('连接服务失败，请检查网络后重试') }
-  if (version!==epoch) throw new Error('会话已结束')
-  if (response.status===401){
-    logout()
-    throw new Error('API 令牌无效')
+  try {
+    response=await fetch(url,{...init,headers:head,signal:init.signal?AbortSignal.any([deadline,init.signal]):deadline})
+  } catch {throw new Error('连接服务失败，请检查网络后重试')}
+  if(version!==epoch)throw new Error('会话已结束')
+  if(response.status===401){
+    if(account.value.authenticated)resetSession(false)
+    throw new Error('登录凭据无效或会话已过期')
   }
-  const payload=await response.json() as T & Receipt
-  if (version!==epoch) throw new Error('会话已结束')
-  if (!response.ok && !(init.method==='POST' && payload.accepted!==undefined)) {
-    throw new Error(payload.error || '请求失败 ('+response.status+')')
+  if(response.ok && url.startsWith('/api/export?')){
+    const data=await response.blob()
+    if(version!==epoch)throw new Error('会话已结束')
+    return data as T
   }
+  const payload=await response.json().catch(()=>{throw new Error('服务返回了无效响应 ('+response.status+')')}) as T & Receipt
+  if(version!==epoch)throw new Error('会话已结束')
+  if(!response.ok && !(init.method==='POST' && payload.accepted!==undefined))throw new Error(payload.error || '请求失败 ('+response.status+')')
   return payload
 }
 
 async function poll(){
-  if (checking || auth.value || document.hidden) return
-  checking=true
+  if(checking.value || !account.value.authenticated || document.hidden)return
+  checking.value=true
   try{
     const fresh=await api<Status>('/api/status')
-    if (status.value && status.value.started_at===fresh.started_at && !badStatus.value) {
+    if(status.value && status.value.started_at===fresh.started_at && !badStatus.value){
       recent.value=[...recent.value.slice(-59),Math.max(0,fresh.written-status.value.written)]
-    } else recent.value=[]
+      samplesAt.value=[...samplesAt.value.slice(-59),Date.now()]
+    } else {recent.value=[]; samplesAt.value=[]}
     status.value=fresh
     badStatus.value=false
   }catch{badStatus.value=true}
-  finally{checking=false}
+  finally{checking.value=false}
 }
 
-async function login(){
-  if (!secret.value.trim()) return
-  token.value=secret.value.trim()
+async function authenticate(initial=false){
+  if(checking.value)return
+  checking.value=true
   authError.value=''
+  const password=!initial && loginMode.value==='password'
+  if(!initial)token.value=password?'':credentials.secret.trim()
   try{
-    status.value=await api<Status>('/api/status')
-    sessionStorage.setItem('mh.token',token.value)
-    secret.value=''
-    auth.value=false
+    if(!legacy){
+      const response=await fetch('/api/session',{
+        method:password?'POST':'GET',signal:AbortSignal.timeout(15000),
+        headers:password?{'Content-Type':'application/json'}:token.value?{Authorization:'Bearer '+token.value}:{},
+        body:password?JSON.stringify({username:credentials.username.trim(),password:credentials.password}):undefined
+      })
+      legacy=response.status===404
+      if(!legacy){
+        if(!response.ok)throw new Error(response.status===401?'登录信息有误':'无法验证会话，请稍后重试')
+        const result=await response.json() as Session
+        account.value=result
+        if(initial && result.password_enabled)loginMode.value='password'
+        if(!result.authenticated){
+          if(!initial)throw new Error('登录信息有误')
+          resetSession(false)
+          return
+        }
+      }
+    }
+    if(legacy){
+      status.value=await api<Status>('/api/status')
+      account.value={authenticated:true,role:'admin',password_enabled:false,token_enabled:!!token.value}
+    }
+    if(token.value)sessionStorage.setItem('mh.token',token.value)
+    else sessionStorage.removeItem('mh.token')
+    credentials.password=''
+    credentials.secret=''
     badStatus.value=false
-    await load()
-  }catch(e){authError.value=message(e)}
-}
-
-async function load(skip=0) {
-  if(auth.value)return
-  const id=++requestID
-  busy.value=true
-  error.value=''
-  offset.value=skip
-  const [min,max]=size.value.split(':')
-  const query=new URLSearchParams({scope:scope.value,q:committed.value,sort:sort.value,limit:String(limit),
-    offset:String(skip),category:category.value, min_size:min||'',max_size:max||''})
-  try{
-    const page=await api<Page>('/api/search?'+query)
-    if(id===requestID) results.value=page
-  }catch(e){if(id===requestID) error.value=message(e)}
-  finally{if(id===requestID)busy.value=false}
-}
-
-function submit(){
-  committed.value=search.value.trim()
-  void load()
-}
-
-function clear(){
-  search.value=''
-  size.value=''
-  category.value=''
-  sort.value='latest'
-  submit()
-}
-
-function closeDetail(){
-  detailID++
-  detail.value=undefined
-  detailOpen.value=false
-  detailError.value=''
-  manual.value=''
-  copied.value=''
-}
-
-async function openDetail(row:Torrent){
-  const id=++detailID
-  detailOpen.value=true
-  try{
-    const record=await api<Torrent>('/api/torrents/'+encodeURIComponent(row.id)+'?scope='+row.scope)
-    if(id===detailID)detail.value=record
-  }catch(e){if(id===detailID)detailError.value=message(e)}
-}
-
-async function copy(text:string){
-  try{
-    await navigator.clipboard.writeText(text)
-    copied.value=text
-    clearTimeout(resetCopy)
-    resetCopy=window.setTimeout(()=>copied.value='',1800)
-  }catch{manual.value=text}
-}
-function shortcut(e:KeyboardEvent){
-  if(e.key==='/' && !upload.value && !detailOpen.value && !auth.value && e.target===document.body){
-    e.preventDefault()
-    queryBox.value?.focus()
+  }catch(e){
+    resetSession(false)
+    if(!initial||!legacy)authError.value=message(e)
+  }finally{
+    checking.value=false
+    ready.value=true
+    if(account.value.authenticated && !status.value)void poll()
   }
 }
-onMounted(async()=>{
+
+async function logout(){
+  const cookie=!legacy && account.value.password_enabled
+  resetSession(true)
+  if(!cookie)return
+  checking.value=true
+  try{
+    const response=await fetch('/api/session',{method:'DELETE',signal:AbortSignal.timeout(15000)})
+    if(!response.ok)throw new Error()
+  }catch{authError.value='未能注销服务端会话，请检查连接或清除此站点的 Cookie。'}
+  finally{checking.value=false}
+}
+
+function showStatus() {
+  if(active.value==='status')return
+  lastCatalog=location.hash
+  history.pushState(null,'','#status')
+  active.value='status'
+  void poll()
+}
+function showCatalog(fields?:Fields) {
+  if(!fields && active.value==='catalog')return
+  history.pushState(null,'',fields?'#'+toParams(fields):lastCatalog||location.pathname)
+  active.value='catalog'
+  if(fields)scope.value=fields.scope
+}
+function handleBack() {
+  if(location.hash==='#status')active.value='status'
+  else {
+    active.value='catalog'
+    catalog.value?.readURL()
+  }
+}
+function imported(network:Scope) {
+  if(active.value==='catalog')catalog.value?.reset(network)
+  else showCatalog(defaults(network))
+}
+onMounted(()=>{
   interval=window.setInterval(poll,5000)
-  document.addEventListener('keydown',shortcut)
   document.addEventListener('visibilitychange',poll)
-  await poll()
-  if(!auth.value) await load()
+  window.addEventListener('popstate',handleBack)
+  void authenticate(true)
 })
 onUnmounted(()=>{
   clearInterval(interval)
-  clearTimeout(resetCopy)
-  document.removeEventListener('keydown',shortcut)
   document.removeEventListener('visibilitychange',poll)
+  window.removeEventListener('popstate',handleBack)
 })
 </script>
 
 <template>
-  <div v-if="auth" class="login">
-    <form class="card" @submit.prevent="login">
-      <img :src="mark" alt="" width="44" height="44"/>
-      <h1>MagnetHarvester</h1>
-      <p>使用服务端配置的 API 令牌访问索引。</p>
-      <input type="password" v-model="secret" placeholder="API 令牌" aria-label="API 令牌" autocomplete="current-password" required />
-      <p v-if="authError" class="danger" role="alert">{{authError}}</p>
-      <button class="primary"><KeyRound/> 登录</button>
-    </form>
+  <div v-if="!ready" class="login"><ASpin :size="32"/></div>
+  <div v-else-if="!account.authenticated" class="login">
+    <ACard :bordered="false">
+      <div class="brand"><img :src="mark" alt="" width="40" height="40"/>MagnetHarvester</div>
+      <ATypographyTitle :heading="5">登录种子索引</ATypographyTitle>
+      <ATabs v-if="account.password_enabled && account.token_enabled" v-model:active-key="loginMode" @change="authError=''">
+        <ATabPane key="password" title="账号密码"/><ATabPane key="token" title="API 令牌"/>
+      </ATabs>
+      <AForm :model="credentials" layout="vertical" size="large" @submit-success="authenticate()">
+        <template v-if="loginMode==='password'">
+          <AFormItem label="用户名" field="username" required>
+            <AInput v-model="credentials.username" placeholder="用户名" autocomplete="username"><template #prefix><IconUser/></template></AInput>
+          </AFormItem>
+          <AFormItem label="密码" field="password" required>
+            <AInputPassword v-model="credentials.password" placeholder="密码" autocomplete="current-password"><template #prefix><IconLock/></template></AInputPassword>
+          </AFormItem>
+        </template>
+        <AFormItem v-else label="API 令牌" field="secret" required>
+          <AInputPassword v-model="credentials.secret" placeholder="API 令牌" autocomplete="off"><template #prefix><IconSafe/></template></AInputPassword>
+        </AFormItem>
+        <AAlert v-if="authError" type="error" class="login-error">{{authError}}</AAlert>
+        <AButton type="primary" html-type="submit" long :loading="checking">登录</AButton>
+      </AForm>
+    </ACard>
   </div>
-  <template v-else>
-    <header>
+  <ALayout v-else>
+    <ALayoutHeader>
       <div class="shell mast">
-        <div class="brand"><img :src="mark" alt="" width="35" height="35"/>MagnetHarvester</div>
-        <nav>
-          <button :class="{active:tab==='catalog'}" @click="tab='catalog'"><Library/> 种子索引</button>
-          <button :class="{active:tab==='status'}" @click="tab='status'; poll()"><Activity/> 运行状态</button>
-        </nav>
-        <div class="connection" :class="{offline:badStatus||status && !status.database_ok}">
-          <span></span>{{badStatus?'服务离线':!status?'连接中':status.database_ok?'ClickHouse 已连接':'数据库离线'}}
-        </div>
-        <button v-if="token" class="icon" aria-label="退出登录" title="退出登录" @click="logout"><LogOut/></button>
+        <div class="brand"><img :src="mark" alt="" width="34" height="34"/>MagnetHarvester</div>
+        <ASpace class="nav" :size="4">
+          <AButton :type="active==='catalog'?'secondary':'text'" @click="showCatalog()"><template #icon><IconApps/></template>种子索引</AButton>
+          <AButton :type="active==='status'?'secondary':'text'" @click="showStatus"><template #icon><IconDashboard/></template>运行状态</AButton>
+        </ASpace>
+        <ABadge class="health" :status="badStatus||status&&!status.database_ok?'danger':status?'success':'processing'"
+          :text="badStatus?'服务离线':!status?'连接中':status.database_ok?'ClickHouse 已连接':'数据库离线'"/>
+        <ATag v-if="basic" color="arcoblue">基本模式</ATag>
+        <ATag v-if="!admin" color="purple">只读</ATag>
+        <AButton v-if="admin" class="upload-btn" type="primary" @click="upload=true"><template #icon><IconUpload/></template>导入种子</AButton>
+        <AButton v-if="account.password_enabled||account.token_enabled" aria-label="退出登录" title="退出登录" @click="logout"><template #icon><IconPoweroff/></template></AButton>
       </div>
-    </header>
-    <main class="shell">
-      <div class="heading between">
-        <h1>{{tab==='catalog'?'种子索引':'运行状态'}}</h1>
-        <button v-if="tab==='catalog'" class="primary" @click="upload=true"><UploadCloud /> 导入种子</button>
-        <button v-else class="outline" @click="poll"><RefreshCw/> 刷新</button>
+    </ALayoutHeader>
+    <ALayoutContent>
+      <div class="shell">
+        <template v-if="active==='status'">
+          <div class="between heading">
+            <h1>运行状态</h1>
+            <AButton :loading="checking" @click="poll();dashboard?.refresh()"><template #icon><IconRefresh/></template>刷新</AButton>
+          </div>
+          <AAlert v-if="badStatus" type="warning">服务连接中断，实时数据暂不可用。</AAlert>
+          <Dashboard v-if="status" ref="dashboard" :data="status" :samples="recent" :timestamps="samplesAt" :initial="scope" :api="api" :basic="basic" @explore="showCatalog"/>
+        </template>
+        <CatalogView v-else ref="catalog" :admin="admin" :basic="basic" :api="api" @upload="upload=true" @network="scope=$event"/>
       </div>
-      <template v-if="tab==='status'">
-        <p v-if="badStatus" role="alert" class="feedback warning"><AlertCircle/>服务连接中断，实时数据暂不可用。</p>
-        <Dashboard v-if="status" :data="status" :samples="recent"/>
-      </template>
-      <template v-else>
-        <form class="searchbar" @submit.prevent="submit">
-          <label><Globe/><select v-model="scope" aria-label="搜索网络" @change="submit">
-            <option v-for="(name,key) in scopes" :key="key" :value="key">{{name}}</option>
-          </select></label>
-          <Search/>
-          <input ref="queryBox" v-model="search" placeholder="搜索种子名称或完整哈希" aria-label="搜索种子名称或完整哈希"/>
-          <button v-if="search" type="button" class="icon" aria-label="清空搜索" @click="search='';submit()"><X/></button>
-          <kbd v-else>/</kbd>
-          <button class="primary">搜索</button>
-        </form>
-        <div class="toolbar between">
-          <div class="categories" aria-label="分类">
-            <button v-for="(item,key) in categories" :key="key" :aria-pressed="key===category" @click="category=key; submit()">{{item.label}}</button>
-          </div>
-          <div class="options">
-            <select v-model="size" aria-label="筛选大小" @change="submit">
-              <option v-for="[name,value] in filters" :key="value" :value="value">{{name}}</option>
-            </select>
-            <select v-model="sort" aria-label="排序" @change="submit">
-              <option value="latest">最近发现</option><option value="size_desc">从大到小</option>
-              <option value="size_asc">从小到大</option><option value="name">名称排序</option>
-            </select>
-            <button class="outline icon" title="刷新索引" aria-label="刷新索引" :disabled="busy" @click="load(offset)"><RefreshCw :class="{spin:busy}"/></button>
-          </div>
-        </div>
-        <div class="catalog card" :aria-busy="busy">
-          <div v-if="busy" class="empty"><RefreshCw class="spin"/>查询中…</div>
-          <div v-else-if="error" class="empty" role="alert"><AlertCircle/><h2>{{error}}</h2><button class="outline" @click="load(offset)">重新查询</button></div>
-          <div v-else-if="!results?.items.length" class="empty">
-            <template v-if="committed || category || size || offset">
-              <FilterX/><h2>未找到匹配的种子</h2><button class="outline" @click="clear">清除搜索与筛选</button>
-            </template>
-            <template v-else>
-              <div class="empty-art"><Database/><Search/></div>
-              <h2>{{scopes[scope]}}索引暂无数据</h2>
-              <p>{{(scope==='public'?status?.crawler_enabled:status?.i2p_enabled)?'采集已开启，首批数据写入后可刷新查看。':'导入种子文件，或在服务端启用采集。'}}</p>
-              <button class="outline" @click="upload=true"><UploadCloud/> 选择导入内容</button>
-            </template>
-          </div>
-          <template v-else>
-            <div class="row labels"><span>名称</span><span>大小</span><span>文件数</span><span>做种 / 下载</span><span>最近发现</span><span>磁力</span></div>
-            <article v-for="t in results.items" :key="t.id" class="row">
-              <button class="item" @click="openDetail(t)">
-                <span class="file-icon" :class="t.category"><component :is="categories[t.category]?.icon || File" /></span>
-                <span class="item-meta">
-                  <strong :title="t.name">{{t.name}}</strong>
-                  <small>{{categories[t.category]?.label || '其他'}}<span>·</span><code>{{displayHash(t)}}</code><span v-if="t.private">私有</span></small>
-                </span>
-              </button>
-              <span class="bytes">{{formatBytes(t.total_size)}}</span>
-              <span class="count">{{t.file_count.toLocaleString()}}</span>
-              <span class="health"><ArrowUp/>{{t.seeders??'—'}}<ArrowDown/>{{t.leechers??'—'}}</span>
-              <time>{{when(t.last_seen)}}</time>
-              <button v-if="magnet(t)" class="icon link" :aria-label="copied===magnet(t)?'已复制':'复制磁力链接'" title="复制磁力链接" @click="copy(magnet(t))">
-                <Check v-if="copied===magnet(t)"/><Magnet v-else/>
-              </button>
-              <span v-else class="unavailable">—</span>
-            </article>
-            <div class="between pagination">
-              <span>第 {{offset+1}} – {{offset+results.items.length}} 项</span>
-              <div class="options">
-                <button class="outline" :disabled="!offset" @click="load(offset-limit)"><ChevronLeft/> 上一页</button>
-                <button class="outline" :disabled="!results.has_more || offset>=100000" @click="load(offset+limit)">下一页 <ChevronRight/></button>
-              </div>
-            </div>
-          </template>
-        </div>
-      </template>
-    </main>
-    <Upload v-if="upload" :api="api" :initial="scope" @close="upload=false" @imported="scope=$event;clear()"/>
-    <Modal v-if="detailOpen" title="种子详情" @close="closeDetail">
-      <p v-if="detailError" role="alert">{{detailError}}</p>
-      <p v-else-if="!detail">正在加载…</p>
-      <template v-else>
-        <h3>{{detail.name}}</h3>
-        <div class="facts">
-          <b>{{scopes[detail.scope]}}</b>
-          <span>{{categories[detail.category]?.label}}</span>
-          <span>{{formatBytes(detail.total_size)}}</span>
-          <span>{{detail.file_count.toLocaleString()}} 个文件</span>
-          <span v-if="detail.private">私有种子</span>
-        </div>
-        <div v-for="(hash,key) in {v1:detail.v1,v2:detail.v2}" :key="key">
-          <div v-if="hash" class="digest"><b>{{key}}</b><code>{{hash}}</code>
-            <button class="icon" :aria-label="'复制 '+key+' 哈希'" @click="copy(hash)"><Check v-if="copied===hash"/><Copy v-else/></button>
-          </div>
-        </div>
-        <dl>
-          <dt>首次发现</dt><dd>{{when(detail.first_seen)}}</dd>
-          <dt>最近发现</dt><dd>{{when(detail.last_seen)}}</dd>
-          <dt>来源</dt><dd>{{detail.source||'—'}}</dd>
-          <dt>做种 / 下载（估计）</dt><dd>{{detail.seeders??'—'}} / {{detail.leechers??'—'}}</dd>
-        </dl>
-        <h4>文件列表 <span v-if="(detail.files?.length || 0) < detail.file_count">仅保留前 {{detail.files?.length||0}} 项</span></h4>
-        <ul class="files">
-          <li v-for="(file,index) in detail.files" :key="index"><File/><span>{{file.path}}</span><b>{{formatBytes(file.size)}}</b></li>
-        </ul>
-        <div v-if="magnet(detail)" class="actions"><button class="primary" @click="copy(magnet(detail))"><Magnet/> {{copied===magnet(detail)?'已复制':'复制磁力链接'}}</button></div>
-      </template>
-    </Modal>
-    <Modal v-if="manual" title="手动复制" @close="manual=''"><textarea readonly :value="manual" @focus="($event.target as HTMLTextAreaElement).select()"></textarea></Modal>
-  </template>
+    </ALayoutContent>
+    <Upload v-if="upload && admin" :api="api" :initial="scope" :basic="basic" :status="status" @close="upload=false" @imported="imported"/>
+  </ALayout>
 </template>

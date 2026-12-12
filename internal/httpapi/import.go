@@ -28,6 +28,16 @@ type batchImporter interface {
 	ImportBatch(context.Context, []model.Import) error
 }
 
+func attachImportID(m *model.Import, id string) {
+	if id == "" {
+		return
+	}
+	if m.Hint == nil {
+		m.Hint = &model.Hint{}
+	}
+	m.Hint.ImportID = id
+}
+
 type rejection struct {
 	Line  int    `json:"line"`
 	Error string `json:"error"`
@@ -55,6 +65,8 @@ func lineImport(raw []byte, scope string) (model.Import, error) {
 		return m, nil
 	}
 	var item struct {
+		model.Hint
+		Scope    string `json:"scope"`
 		InfoHash string `json:"infoHash"`
 		Hash     string `json:"hash"`
 		Name     string `json:"name"`
@@ -66,10 +78,19 @@ func lineImport(raw []byte, scope string) (model.Import, error) {
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return m, errors.New("需提供磁力链接或单行 JSON 记录")
 	}
+	if item.Scope != "" && item.Scope != scope {
+		return m, errors.New("导入记录的网络与目标网络不一致")
+	}
 	if len(item.Name) > 4096 || len(item.Source) > 128 || strings.ContainsRune(item.Source, 0) {
 		return m, errors.New("名称或来源无效")
 	}
 	m.Name, m.TotalSize, m.Private = item.Name, item.Size, item.Private
+	if item.Hint.HasValues() {
+		if data, err := json.Marshal(item.Hint); err != nil || len(data) > 16384 || len(item.ImportID) > 128 {
+			return m, errors.New("导入提示过长")
+		}
+		m.Hint = &item.Hint
+	}
 	if item.Source != "" {
 		m.Source = item.Source
 	}
@@ -99,6 +120,11 @@ func (a api) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
+	importID := strings.TrimSpace(r.Header.Get("X-Import-Id"))
+	if len(importID) > 128 {
+		problem(w, 400, "导入批号过长")
+		return
+	}
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var input io.Reader = r.Body
 	if media == "multipart/form-data" {
@@ -197,6 +223,7 @@ func (a api) upload(w http.ResponseWriter, r *http.Request) {
 				result.reject(line, err.Error())
 				continue
 			}
+			attachImportID(&m, importID)
 			if !supportsBatch {
 				if !commit(m, line) {
 					return

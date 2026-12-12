@@ -183,6 +183,40 @@ func TestSampleToMetadata(t *testing.T) {
 	}
 }
 
+func TestBasicWirePaths(t *testing.T) {
+	raw := bencode.Encode(bencode.Dict{
+		"name": "sample.mkv", "length": 20, "private": 1,
+		"piece length": 16384, "pieces": make([]byte, 20), "extra": make([]byte, pieceBytes),
+	})
+	key := sha1.Sum(raw)
+	for _, scope := range []string{"public", "i2p"} {
+		t.Run(scope, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Basic = true
+			a, b := net.Pipe()
+			defer a.Close()
+			done := make(chan error, 1)
+			go func() { done <- servePeer(b, raw) }()
+			var got model.Torrent
+			var err error
+			if scope == "i2p" {
+				got, _, err = cfg.FetchI2PInfo(t.Context(), a, key[:])
+			} else {
+				got, err = fetch(t.Context(), a, key[:], cfg, nil, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if got.Scope != scope || !got.Private || got.Category != "" || got.FileCount != 0 || got.Files != nil || got.Name != "sample.mkv" || got.TotalSize != 20 || got.V1 != hex.EncodeToString(key[:]) {
+				t.Fatalf("unexpected basic metadata %+v", got)
+			}
+		})
+	}
+}
+
 func TestReferralPolicy(t *testing.T) {
 	c := DefaultConfig()
 	c.IPv6 = true
