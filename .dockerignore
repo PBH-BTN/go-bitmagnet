@@ -1,0 +1,12 @@
+.git
+.tools
+bin/*
+!bin/magnet-harvester-linux-*
+data
+secrets
+.env
+config.yml
+**/node_modules
+**/.test
+**/*.log
+**/*.exe

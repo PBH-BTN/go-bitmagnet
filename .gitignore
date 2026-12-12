@@ -1,0 +1,11 @@
+.tools/
+/bin/
+/data/
+/config.yml
+/secrets/
+*.exe
+*.test
+*.log
+/coverage.out
+.env
+.idea/

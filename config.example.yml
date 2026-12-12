@@ -1,0 +1,90 @@
+# Copy to config.yml. CLI flags precede commands. Use MH_... to override.
+server:
+  listen: "127.0.0.1:8080"
+  token: "${MH_SERVER_TOKEN}"
+metrics:
+  # /metrics is also served on the main port.
+  listen: ""
+clickhouse:
+  address: "127.0.0.1:9000"
+  database: magnet
+  username: default
+  password: "${CLICKHOUSE_PASSWORD}"
+  tls: false
+  compression: lz4
+  max_open_connections: 8
+  max_idle_connections: 4
+  dial_timeout_ms: 5000
+cache:
+  known_hash_capacity: 1000000
+  pending_hash_capacity: 50000
+  failed_hash_capacity: 100000
+  failed_hash_ttl_seconds: 3600
+  activity_capacity: 200000
+  persistent: true
+writer:
+  batch_size: 10000
+  flush_interval_ms: 5000
+  max_batch_bytes: 33554432
+  buffer_bytes: 134217728
+  workers: 2
+  activity:
+    batch_size: 50000
+    flush_interval_ms: 60000
+  wal:
+    directory: ./data/wal
+    max_size_mb: 4096
+    retry_interval_ms: 1000
+    max_retry_interval_ms: 60000
+crawler:
+  enabled: true
+  ipv4: true
+  ipv6: false
+  bep51: true
+  queries_per_second: 32
+  max_nodes: 4096
+  metadata_workers: 128
+  metadata_timeout_ms: 15000
+  max_metadata_bytes: 16777216
+  metadata_inflight_bytes: 134217728
+  save_files_threshold: 100
+  rescrape_interval_hours: 720
+network:
+  # DHT needs UDP. A regular HTTP CONNECT proxy only works as metadata route.
+  # Set both routes explicitly to select a tunnel. ClickHouse is always direct.
+  routes:
+    dht: direct
+    metadata: direct
+  transports:
+    proxy:
+      type: http
+      url: "http://127.0.0.1:7890"
+    socks:
+      type: socks5
+      url: "socks5://127.0.0.1:1080"
+      remote_dns: true
+      dns: ["1.1.1.1"]
+    wg:
+      type: wireguard
+      config_file: ./secrets/wg0.conf
+    tail:
+      type: tailscale
+      hostname: magnet-harvester
+      state_dir: ./data/tailscale
+      auth_key: "${TS_AUTHKEY}"
+      exit_node: "my-exit-node"
+      dns: ["1.1.1.1"]
+i2p:
+  enabled: false
+  router:
+    mode: external
+    implementation: java-i2p
+  sam:
+    address: "127.0.0.1:7656"
+    udp_port: 7655
+  identity_file: ./data/i2p/destination.key
+  trackers: []
+  dht:
+    enabled: false
+    port: 48981
+    bootstrap_nodes: []

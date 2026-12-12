@@ -1,0 +1,34 @@
+services:
+  harvester:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      MH_SERVER_LISTEN: "0.0.0.0:8080"
+      MH_SERVER_TOKEN: "${MH_SERVER_TOKEN:?Provide MH_SERVER_TOKEN in .env}"
+      MH_CLICKHOUSE_ADDRESS: "clickhouse:9000"
+      MH_CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?Provide CLICKHOUSE_PASSWORD in .env}"
+      MH_CRAWLER_ENABLED: "${MH_CRAWLER_ENABLED:-true}"
+    volumes:
+      - harvester-data:/app/data
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 40s
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3-alpine
+    environment:
+      CLICKHOUSE_DB: magnet
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:?Provide CLICKHOUSE_PASSWORD in .env}"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  clickhouse-data:
+  harvester-data:

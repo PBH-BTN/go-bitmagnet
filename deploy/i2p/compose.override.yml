@@ -1,0 +1,44 @@
+# Optional second Compose file. Paths are relative to the first file in the project root.
+services:
+  harvester:
+    environment:
+      MH_I2P_ENABLED: "true"
+      MH_I2P_ROUTER_MODE: managed
+      MH_I2P_ROUTER_IMPLEMENTATION: java-i2p
+      MH_I2P_SAM_ADDRESS: "127.0.0.1:7656"
+      MH_I2P_SAM_UDP_PORT: "7655"
+      MH_I2P_SAM_CALLBACK_HOST: "127.0.0.1"
+      MH_I2P_IDENTITY_FILE: /app/data/i2p/destination.key
+  i2p:
+    image: geti2p/i2p@sha256:208428037722c04978608dac30abd24ec836da12c047068dae469e14d895ce71
+    network_mode: service:harvester
+    depends_on:
+      harvester:
+        condition: service_started
+        restart: true
+    environment:
+      IP_ADDR: "127.0.0.1"
+      JVM_XMX: "512m"
+    entrypoint: ["/bin/sh", "/opt/mh-start-i2p.sh"]
+    volumes:
+      - ./deploy/i2p/start.sh:/opt/mh-start-i2p.sh:ro
+      - i2p-router:/i2p/.i2p
+    healthcheck:
+      # SAM negotiation only. Does not create a Destination or contact peers.
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/7656
+          printf 'HELLO VERSION MIN=3.3 MAX=3.3\n' >&3
+          head -n 1 <&3 | grep -Eq '^HELLO REPLY .*(RESULT=OK.*VERSION=3\.3|VERSION=3\.3.*RESULT=OK)'
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 4
+    restart: unless-stopped
+    stop_grace_period: 90s
+
+volumes:
+  i2p-router:
